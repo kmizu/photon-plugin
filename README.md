@@ -45,7 +45,51 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 
 ---
 
-## Quick Start
+## Quick Start (`uv`)
+
+Install [uv](https://docs.astral.sh/uv/) if you don't have it yet, then clone and sync:
+
+```bash
+git clone https://github.com/kmizu/photon-plugin.git
+cd photon-plugin
+
+# Create venv and install dependencies (with 4-bit quantization support)
+uv sync --extra quant
+
+# (Optional, NVIDIA CUDA) Install CUDA-enabled PyTorch if uv resolved CPU-only torch
+uv pip install torch --index-url https://download.pytorch.org/whl/cu128
+```
+
+Or install directly from GitHub as a `uv` tool:
+
+```bash
+uv tool install "git+https://github.com/kmizu/photon-plugin.git"
+```
+
+### CLI (via `uv run`)
+```bash
+# Calibrate an external FP32 adapter on a frozen model (~2 min)
+uv run python eval_needle_rope.py \
+  --model unsloth/gemma-4-12b-it \
+  --load-4bit \
+  --seq-len 1408 --prefix-len 1280 \
+  --steps 100 --lr 2e-4 --warmup 15 \
+  --tag gemma4_12b
+
+# Run apples-to-apples 1K-32K benchmark
+uv run photon-plugin benchmark \
+  --model unsloth/gemma-4-12b-it \
+  --adapter photon_plug_gemma4_12b.safetensors \
+  --lengths 1024,4096,16384,32768 \
+  --baseline-max-len 16384 \
+  --out bench_gemma4_12b.json
+
+# Generate with saved adapter
+uv run photon-plugin generate \
+  --model unsloth/gemma-4-12b-it \
+  --adapter photon_plug_gemma4_12b.safetensors \
+  --prompt "Summarize the key ideas of PHOTON."
+```
 
 ### Python API
 ```python
@@ -63,30 +107,10 @@ text, stats = engine.generate_photon(ids, max_new_tokens=128, use_restore=True)
 print(text, stats)
 ```
 
-### CLI
-```bash
-# Calibrate an external FP32 adapter on a frozen model
-python eval_needle_rope.py --model unsloth/gemma-4-12b-it --load-4bit --steps 100 --lr 2e-4 --tag gemma4_12b
-
-# Run apples-to-apples 1K-32K benchmark
-python photon_cli.py benchmark \
-  --model unsloth/gemma-4-12b-it \
-  --adapter photon_plug_gemma4_12b.safetensors \
-  --lengths 1024,4096,16384,32768 \
-  --baseline-max-len 16384 \
-  --out bench_gemma4_12b.json
-
-# Generate with saved adapter
-python photon_cli.py generate \
-  --model unsloth/gemma-4-12b-it \
-  --adapter photon_plug_gemma4_12b.safetensors \
-  --prompt "Summarize the key ideas of PHOTON."
-```
-
 ### Tests
 ```bash
-python test_photon_plug.py
-python test_engine.py
+uv run python test_photon_plug.py
+uv run python test_engine.py
 ```
 
 See [ROADMAP.md](ROADMAP.md) for the 128K–1M scaling plan (INT8/recompute CPU offload, $L=3$ 1/64 hierarchy, and workload-aware tuning).

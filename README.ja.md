@@ -41,12 +41,30 @@
 
 ---
 
-## かんたん使い方
+## かんたんセットアップ & 使い方（`uv` 前提）
+
+[uv](https://docs.astral.sh/uv/) だけで仮想環境づくりから実行まで一発で完結します。
+
+```bash
+git clone https://github.com/kmizu/photon-plugin.git
+cd photon-plugin
+
+# 依存パッケージをまとめて導入（4-bit 量子化サポート込み）
+uv sync --extra quant
+
+# （NVIDIA GPU を使う場合）CUDA 版 PyTorch を入れる
+uv pip install torch --index-url https://download.pytorch.org/whl/cu128
+```
+
+GitHub から直接 `uv tool` として入れることもできます：
+```bash
+uv tool install "git+https://github.com/kmizu/photon-plugin.git"
+```
 
 ### 1. アダプタをキャリブレーション（約 2 分）
 ```bash
 # 例: Gemma-4-12B (4-bit) 向けの FP32 アダプタを作成
-python eval_needle_rope.py \
+uv run python eval_needle_rope.py \
   --model unsloth/gemma-4-12b-it \
   --load-4bit \
   --seq-len 1408 --prefix-len 1280 \
@@ -57,13 +75,13 @@ python eval_needle_rope.py \
 ### 2. CLI で生成・ベンチマーク
 ```bash
 # 通常のテキスト生成（長文ファイルも --prompt-file で指定可能）
-python photon_cli.py generate \
+uv run photon-plugin generate \
   --model unsloth/gemma-4-12b-it \
   --adapter photon_plug_gemma4_12b.safetensors \
   --prompt "PHOTONの仕組みを3行で教えて。"
 
 # 1K〜32K の速度・VRAM・合言葉ベンチマーク
-python photon_cli.py benchmark \
+uv run photon-plugin benchmark \
   --model unsloth/gemma-4-12b-it \
   --adapter photon_plug_gemma4_12b.safetensors \
   --lengths 1024,4096,16384,32768 \
@@ -94,8 +112,8 @@ print(stats)
 
 ### 4. テスト実行
 ```bash
-python test_photon_plug.py
-python test_engine.py
+uv run python test_photon_plug.py
+uv run python test_engine.py
 ```
 
 128K〜1M トークンへ伸ばすための設計（INT8/再計算オフロード、$L=3$ の 1/64 階層化など）は [ROADMAP.md](ROADMAP.md) にまとめています。
