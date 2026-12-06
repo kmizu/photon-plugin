@@ -39,6 +39,7 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 | **32K** (`33,991`) | *(skipped >24GB)* | **`26.02s`** | — | **`11.1 tok/s`** | *(>30 GB)* | **`8,601 MiB`** | `-93.2%` | miss (`restore_blocks=6`) |
 | **64K** (`68,033`) | *(skipped >24GB)* | **`56.28s`** | — | **`10.8 tok/s`** | *(>30 GB)* | **`8,691 MiB`** | `-93.4%` | **PASS** (`MAPLE-SEVEN`, `restore_blocks=8`) |
 | **100K+** (`106,254`) | *(skipped >24GB)* | **`83.01s`** | — | **`11.3 tok/s`** | *(>30 GB)* | **`8,792 MiB`** (`+319 MB` vs 1K!) | **`-93.6%`** | **PASS** (`COBALT-492`, `restore_blocks=8`) |
+| **256K (Max)** (`257,572`) | *(skipped >24GB)* | **`216.89s`** | — | **`11.2 tok/s`** | *(>30 GB)* | **`9,237 MiB`** (`+764 MB` vs 1K!) | **`-93.7%`** | **PASS** (`MAPLE-SEVEN`, `restore_blocks=8`) |
 
 ### Honest Limitations
 - **Short prompts (1K–4K)**: Chunked prefill + routing adds overhead (`0.6–1.0s`), so TTFT is slower than baseline at ≤4K. The real crossover on a 24 GB GPU is around **8K–16K+**, where baseline spills into shared RAM or OOMs while `photon-plugin` keeps VRAM flat (`+79 MB` to `+128 MB` from 1K to 32K).
