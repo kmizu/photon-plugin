@@ -92,9 +92,38 @@ def test_streaming_generate_with_distilgpt2():
     print('streaming stats:', stats)
 
 
+def test_l3_64x_hierarchy_and_save_load():
+    cfg = PhotonPlugConfig(
+        n_layers=2, n_kv_heads=2, head_dim=16, chunk_sizes=(4, 4, 4), r_expand=1,
+        local_window=8, keep_sink=4,
+    )
+    assert cfg.chunk_total == 64
+    assert cfg.compression_ratio == 64.0
+    plug = PhotonPlug(cfg)
+
+    # 4 sink + 128 middle (2 blocks of 64) + 8 tail = 140 tokens -> 4 + 2 + 8 = 14 slots!
+    cache = DynamicCache()
+    k0 = torch.randn(1, 2, 140, 16)
+    v0 = torch.randn(1, 2, 140, 16)
+    cache.update(k0, v0, 0)
+    cache.update(k0.clone(), v0.clone(), 1)
+
+    comp, rec_loss, stats = plug.compress_cache(cache, keep_tail=8, keep_sink=4)
+    assert stats['compressed_slots'] == 2
+    assert stats['total_kv_slots'] == 14
+    assert rec_loss.item() < 1e-5
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / 'l3.safetensors'
+        plug.save_adapter(p)
+        loaded = PhotonPlug.load_adapter(p)
+        assert loaded.cfg.chunk_sizes == (4, 4, 4)
+        assert loaded.cfg.chunk_total == 64
+
+
 if __name__ == '__main__':
     test_compression_ratio_and_identity_init()
     test_hybrid_layer_passthrough()
     test_save_and_load_safetensors()
+    test_l3_64x_hierarchy_and_save_load()
     test_streaming_generate_with_distilgpt2()
     print('ALL TESTS PASSED')

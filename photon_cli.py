@@ -1,27 +1,32 @@
-"""Unified CLI for PHOTON-Plug: calibrate, benchmark (1K-32K), and generate.
+"""Unified CLI for photon-plugin (v0.2): calibrate, export (safetensors), benchmark, and generate.
 
 Examples:
-  python photon_cli.py benchmark --model Qwen/Qwen2.5-1.5B-Instruct --adapter photon_plug_qwen25_1.5b_v2.safetensors --lengths 1024,4096,16384,32768 --max-new 64 --out bench_qwen25_1.5b.json
-  python photon_cli.py benchmark --model unsloth/gemma-4-12b-it --adapter photon_plug_gemma4_12b.safetensors --lengths 1024,4096,16384,32768 --max-new 64 --out bench_gemma4_12b.json
-  python photon_cli.py generate --model unsloth/gemma-4-12b-it --adapter photon_plug_gemma4_12b.safetensors --prompt "Explain PHOTON in 3 bullets."
+  uv run photon-plugin calibrate --model unsloth/gemma-4-12b-it --steps 100 --out photon_gemma4.safetensors
+  uv run photon-plugin export --model unsloth/gemma-4-12b-it --adapter photon_gemma4.safetensors --out ./gemma4-photon --bundle-weights
+  uv run photon-plugin generate --model ./gemma4-photon --prompt "Explain PHOTON in 3 bullets."
+  uv run photon-plugin benchmark --model ./gemma4-photon --lengths 1024,4096,16384,32768 --offload-dtype int8
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
+import time
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
-from engine import PhotonEngine
-from eval_needle_rope import FILLER_PARAGRAPHS, NEEDLES
+from engine import GenerationStats, PhotonEngine, clone_cache, export_photon_model
+from single_safetensors import export_single_safetensors
+from eval_needle_rope import FILLER_PARAGRAPHS, NEEDLES, build_chunks, forward_with_cache, load_model
+from photon_plug import PhotonPlug
 
 
 def build_long_needle_prompt(engine: PhotonEngine, target_tokens: int, code: str, label: str, depth: float = 0.25, seed: int = 42) -> tuple[str, torch.Tensor]:
     rng = random.Random(seed)
     needle = f'IMPORTANT RECORD: The {label} is {code}. Remember {code} exactly.'
-    # Build fast by pre-measuring average paragraph token length
     sample_toks = [len(engine.tok.encode(p, add_special_tokens=False)) for p in FILLER_PARAGRAPHS]
     avg_p = max(1, sum(sample_toks) // len(sample_toks))
     n_paras = max(4, (target_tokens - 96) // avg_p)
@@ -39,7 +44,6 @@ def build_long_needle_prompt(engine: PhotonEngine, target_tokens: int, code: str
 
 
 def build_long_gen_prompt(engine: PhotonEngine, target_tokens: int, seed: int = 7) -> tuple[str, torch.Tensor]:
-    """Long prompt asking for a 64+ token summary so decode tok/s is measured cleanly over full max_new_tokens."""
     rng = random.Random(seed)
     sample_toks = [len(engine.tok.encode(p, add_special_tokens=False)) for p in FILLER_PARAGRAPHS]
     avg_p = max(1, sum(sample_toks) // len(sample_toks))
@@ -55,6 +59,88 @@ def build_long_gen_prompt(engine: PhotonEngine, target_tokens: int, seed: int = 
     return prompt, ids
 
 
+def cmd_calibrate(args):
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    chunk_sizes = tuple(int(x) for x in args.chunk_sizes.split(','))
+    print(f'Loading {args.model} (4bit={not args.no_4bit}) on {device}...', flush=True)
+    model, tok = load_model(args.model, load_4bit=not args.no_4bit, device=device)
+    plug = PhotonPlug.from_model_config(
+        model.config,
+        chunk_sizes=chunk_sizes,
+        r_expand=args.r_expand,
+        local_window=args.keep_tail,
+        keep_sink=args.keep_sink,
+    ).to(device)
+    first_active = plug.cfg.active_layers[0]
+    n_plug = sum(p.numel() for p in plug.parameters())
+    print(f'PHOTON-Plug cfg={plug.cfg} | adapter={n_plug:,} params ({n_plug*4/1e6:.2f} MB FP32)', flush=True)
+
+    chunks = build_chunks(tok, seq_len=args.seq_len, max_chunks=60, corpus_path=args.corpus)
+    train_chunks = chunks[:-max(6, len(chunks) // 5)]
+    opt = torch.optim.AdamW(plug.parameters(), lr=args.lr, weight_decay=1e-4)
+
+    def lr_lambda(step_idx: int):
+        if step_idx < args.warmup:
+            return float(step_idx + 1) / max(1, args.warmup)
+        prog = (step_idx - args.warmup) / max(1, args.steps - args.warmup)
+        return 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    t0 = time.time()
+    plug.train()
+    for step in range(1, args.steps + 1):
+        seq = train_chunks[(step - 1) % len(train_chunks)].unsqueeze(0).to(device)
+        pre, suf = seq[:, :args.prefix_len], seq[:, args.prefix_len:]
+        with torch.no_grad():
+            base_cache = model(input_ids=pre, use_cache=True).past_key_values
+            t_logits = forward_with_cache(model, suf, clone_cache(base_cache), args.prefix_len, first_active)[:, :-1, :].float()
+            t_logp = F.log_softmax(t_logits, dim=-1)
+            t_p = t_logp.exp()
+
+        ph_cache, rec_loss, _ = plug.compress_cache(base_cache, keep_tail=args.keep_tail, keep_sink=args.keep_sink)
+        p_logits = forward_with_cache(model, suf, ph_cache, args.prefix_len, first_active)[:, :-1, :].float()
+        p_logp = F.log_softmax(p_logits, dim=-1)
+        kl_loss = (t_p * (t_logp - p_logp)).sum(dim=-1).mean()
+        loss = kl_loss + args.alpha_rec * rec_loss
+
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(plug.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step % 20 == 0 or step == args.steps:
+            print(f'step {step:3d}/{args.steps} | kl={kl_loss.item():.4f} rec={rec_loss.item():.4f} ({time.time()-t0:.1f}s)', flush=True)
+
+    out_path = Path(args.out)
+    plug.save_adapter(out_path)
+    print(f'Saved calibrated adapter to {out_path} ({out_path.stat().st_size:,} bytes)', flush=True)
+
+
+def cmd_export(args):
+    if args.single_safetensors:
+        res = export_single_safetensors(
+            model_id_or_dir=args.model,
+            adapter_path=args.adapter,
+            out_dir=args.out,
+            chunk_size=args.chunk_size,
+            restore_blocks=args.restore_blocks,
+            query_tail=args.query_tail,
+            offload_dtype=args.offload_dtype,
+        )
+    else:
+        res = export_photon_model(
+            model_id_or_dir=args.model,
+            adapter_path=args.adapter,
+            out_dir=args.out,
+            bundle_weights=args.bundle_weights,
+            chunk_size=args.chunk_size,
+            restore_blocks=args.restore_blocks,
+            query_tail=args.query_tail,
+            offload_dtype=args.offload_dtype,
+        )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def cmd_benchmark(args):
     engine = PhotonEngine.from_pretrained(
         model_id=args.model,
@@ -63,37 +149,37 @@ def cmd_benchmark(args):
         chunk_size=args.chunk_size,
         restore_blocks=args.restore_blocks,
         query_tail=args.query_tail,
+        offload_dtype=args.offload_dtype,
     )
     lengths = [int(x) for x in args.lengths.split(',')]
 
-    # Warmup on short prompt so CUDA kernels / bnb dequant buffers are initialized
     warm_ids = engine.tok(engine.format_chat('Say hi.'), return_tensors='pt', add_special_tokens=False)['input_ids']
     _, _ = engine.generate_baseline(warm_ids, max_new_tokens=8)
 
     results = {
         'model': args.model,
-        'adapter': args.adapter,
+        'adapter': Path(args.adapter).name if args.adapter else '',
         'load_4bit': not args.no_4bit,
-        'chunk_size': args.chunk_size,
-        'restore_blocks': args.restore_blocks,
+        'chunk_size': engine.chunk_size,
+        'restore_blocks': engine.restore_blocks,
+        'offload_dtype': engine.offload_dtype,
         'max_new_tokens': args.max_new,
         'plug_cfg': engine.plug.cfg.__dict__,
         'speed_benchmarks': [],
         'needle_benchmarks': [],
     }
 
-    print(f'\n=== Speed & VRAM Benchmark ({args.model}, max_new={args.max_new}) ===', flush=True)
+    print(f'\n=== Speed & VRAM Benchmark ({args.model}, offload={engine.offload_dtype}, max_new={args.max_new}) ===', flush=True)
     for L in lengths:
         _, ids = build_long_gen_prompt(engine, L, seed=10 + L)
         actual_T = ids.shape[1]
 
         if args.baseline_max_len > 0 and L > args.baseline_max_len:
-            from engine import GenerationStats
             b_text = ''
             b_stats = GenerationStats(
                 mode='baseline', prompt_tokens=actual_T, generated_tokens=0,
                 ttft_s=0.0, decode_s=0.0, total_s=0.0, prefill_tok_s=0.0, decode_tok_s=0.0,
-                peak_vram_mib=0.0, final_kv_slots=0, kv_reduction_pct=0.0,
+                peak_vram_mib=0.0, final_kv_slots=0, kv_reduction_pct=0.0, offload_dtype='none',
                 status='skipped_vram_guard', error=f'L={L} > baseline_max_len={args.baseline_max_len}',
             )
         else:
@@ -114,16 +200,17 @@ def cmd_benchmark(args):
             row['speedup_total'] = round(b_stats.total_s / max(1e-6, p_stats.total_s), 2)
             row['vram_saved_mib'] = round(b_stats.peak_vram_mib - p_stats.peak_vram_mib, 1)
             print(
-                f'T={actual_T:5d} | TTFT {b_stats.ttft_s:6.3f}s -> {p_stats.ttft_s:6.3f}s ({row["speedup_ttft"]:.2f}x) '
-                f'| Dec {b_stats.decode_tok_s:5.1f} -> {p_stats.decode_tok_s:5.1f} tok/s ({row["speedup_decode"]:.2f}x) '
-                f'| VRAM {b_stats.peak_vram_mib:7.1f} -> {p_stats.peak_vram_mib:7.1f} MiB ({row["vram_saved_mib"]:+.1f}) '
-                f'| KV -{p_stats.kv_reduction_pct:.1f}%',
+                f'T={actual_T:6d} | TTFT {b_stats.ttft_s:6.2f}s -> {p_stats.ttft_s:6.2f}s ({row["speedup_ttft"]:.2f}x) '
+                f'| Dec {b_stats.decode_tok_s:5.1f} -> {p_stats.decode_tok_s:5.1f} tok/s '
+                f'| VRAM {b_stats.peak_vram_mib:7.1f} -> {p_stats.peak_vram_mib:7.1f} MiB '
+                f'| CPU {p_stats.cpu_offload_mib:6.1f} MiB ({p_stats.offload_dtype}) | KV -{p_stats.kv_reduction_pct:.1f}%',
                 flush=True,
             )
         else:
             print(
-                f'T={actual_T:5d} | baseline={b_stats.status} (VRAM {b_stats.peak_vram_mib}) '
-                f'| photon={p_stats.status} (TTFT {p_stats.ttft_s}s, Dec {p_stats.decode_tok_s} tok/s, VRAM {p_stats.peak_vram_mib} MiB, KV -{p_stats.kv_reduction_pct}%)',
+                f'T={actual_T:6d} | baseline={b_stats.status} | photon={p_stats.status} '
+                f'(TTFT {p_stats.ttft_s:.2f}s, Dec {p_stats.decode_tok_s:.2f} tok/s, VRAM {p_stats.peak_vram_mib:.1f} MiB, '
+                f'CPU {p_stats.cpu_offload_mib:.1f} MiB [{p_stats.offload_dtype}], KV -{p_stats.kv_reduction_pct:.1f}%)',
                 flush=True,
             )
         results['speed_benchmarks'].append(row)
@@ -136,12 +223,11 @@ def cmd_benchmark(args):
             _, ids = build_long_needle_prompt(engine, L, code, label, depth=0.25, seed=200 + idx)
             actual_T = ids.shape[1]
             if args.baseline_max_len > 0 and L > args.baseline_max_len:
-                from engine import GenerationStats
                 b_text = ''
                 b_stats = GenerationStats(
                     mode='baseline', prompt_tokens=actual_T, generated_tokens=0,
                     ttft_s=0.0, decode_s=0.0, total_s=0.0, prefill_tok_s=0.0, decode_tok_s=0.0,
-                    peak_vram_mib=0.0, final_kv_slots=0, kv_reduction_pct=0.0,
+                    peak_vram_mib=0.0, final_kv_slots=0, kv_reduction_pct=0.0, offload_dtype='none',
                     status='skipped_vram_guard', error=f'L={L} > baseline_max_len={args.baseline_max_len}',
                 )
             else:
@@ -160,15 +246,17 @@ def cmd_benchmark(args):
                 'photon_status': p_stats.status,
                 'photon_kv_reduction_pct': p_stats.kv_reduction_pct,
                 'photon_vram_mib': p_stats.peak_vram_mib,
+                'photon_cpu_offload_mib': p_stats.cpu_offload_mib,
             }
             print(
-                f'Needle T={actual_T:5d} gold={code:12s} | base={nrow["baseline_hit"]} ({nrow["baseline_status"]}: {nrow["baseline_out"][:20]}) '
-                f'| photon={nrow["photon_hit"]} ({nrow["photon_status"]}: {nrow["photon_out"][:20]}, KV -{p_stats.kv_reduction_pct}%)',
+                f'Needle T={actual_T:6d} gold={code:12s} | base={nrow["baseline_hit"]} ({nrow["baseline_status"]}) '
+                f'| photon={nrow["photon_hit"]} ({nrow["photon_out"][:20]}, KV -{p_stats.kv_reduction_pct}%, CPU {p_stats.cpu_offload_mib:.1f} MiB)',
                 flush=True,
             )
             results['needle_benchmarks'].append(nrow)
 
     out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding='utf-8')
     print(f'\nSaved benchmark report to {out_path}', flush=True)
 
@@ -180,6 +268,7 @@ def cmd_generate(args):
         load_4bit=not args.no_4bit,
         chunk_size=args.chunk_size,
         restore_blocks=args.restore_blocks,
+        offload_dtype=args.offload_dtype,
     )
     prompt_text = Path(args.prompt_file).read_text(encoding='utf-8') if args.prompt_file else args.prompt
     formatted = engine.format_chat(prompt_text)
@@ -194,32 +283,63 @@ def cmd_generate(args):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog='photon_cli', description='PHOTON-Plug CLI for frozen-weight KV compression')
+    ap = argparse.ArgumentParser(prog='photon-plugin', description='PHOTON-Plug CLI for frozen-weight KV compression')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
+    pc = sub.add_parser('calibrate', help='Calibrate an external FP32 PHOTON adapter on a frozen model')
+    pc.add_argument('--model', required=True)
+    pc.add_argument('--no-4bit', action='store_true')
+    pc.add_argument('--chunk-sizes', default='4,4', help='Comma-separated hierarchy e.g. 4,4 (16x) or 4,4,4 (64x)')
+    pc.add_argument('--r-expand', type=int, default=1)
+    pc.add_argument('--seq-len', type=int, default=1408)
+    pc.add_argument('--prefix-len', type=int, default=1280)
+    pc.add_argument('--keep-tail', type=int, default=64)
+    pc.add_argument('--keep-sink', type=int, default=4)
+    pc.add_argument('--steps', type=int, default=100)
+    pc.add_argument('--lr', type=float, default=2e-4)
+    pc.add_argument('--warmup', type=int, default=15)
+    pc.add_argument('--alpha-rec', type=float, default=0.3)
+    pc.add_argument('--corpus', default='', help='Optional text/jsonl corpus path')
+    pc.add_argument('--out', default='photon_adapter.safetensors')
+    pc.set_defaults(func=cmd_calibrate)
+
+    pe = sub.add_parser('export', help='Export a self-contained PHOTON safetensors package directory')
+    pe.add_argument('--model', required=True, help='Base HF model ID or local safetensors directory')
+    pe.add_argument('--adapter', required=True, help='Path to calibrated .safetensors adapter')
+    pe.add_argument('--out', required=True, help='Output directory for exported PHOTON model')
+    pe.add_argument('--single-safetensors', action='store_true', help='Merge base model + PHOTON adapter into ONE single model.safetensors (streaming, ~8 MiB RAM)')
+    pe.add_argument('--bundle-weights', action='store_true', help='Link/copy base safetensors shards alongside photon_adapter.safetensors')
+    pe.add_argument('--chunk-size', type=int, default=512)
+    pe.add_argument('--restore-blocks', type=int, default=8)
+    pe.add_argument('--query-tail', type=int, default=24)
+    pe.add_argument('--offload-dtype', choices=['int8', 'bf16'], default='int8')
+    pe.set_defaults(func=cmd_export)
+
     pb = sub.add_parser('benchmark', help='Run apples-to-apples speed/VRAM/Needle benchmarks')
-    pb.add_argument('--model', required=True)
+    pb.add_argument('--model', required=True, help='HF model ID or exported PHOTON directory')
     pb.add_argument('--adapter', default='')
     pb.add_argument('--no-4bit', action='store_true')
     pb.add_argument('--lengths', default='1024,4096,16384,32768')
     pb.add_argument('--max-new', type=int, default=64)
-    pb.add_argument('--chunk-size', type=int, default=512)
-    pb.add_argument('--restore-blocks', type=int, default=6)
-    pb.add_argument('--query-tail', type=int, default=24)
-    pb.add_argument('--baseline-max-len', type=int, default=16384, help='Skip baseline above this length to avoid WDDM VRAM thrashing (0=no limit)')
+    pb.add_argument('--chunk-size', type=int, default=None)
+    pb.add_argument('--restore-blocks', type=int, default=None)
+    pb.add_argument('--query-tail', type=int, default=None)
+    pb.add_argument('--offload-dtype', choices=['int8', 'bf16'], default=None)
+    pb.add_argument('--baseline-max-len', type=int, default=16384)
     pb.add_argument('--skip-needle', action='store_true')
     pb.add_argument('--out', default='benchmark_cli.json')
     pb.set_defaults(func=cmd_benchmark)
 
-    pg = sub.add_parser('generate', help='Generate text with PHOTON-Plug')
-    pg.add_argument('--model', required=True)
+    pg = sub.add_parser('generate', help='Generate text with photon-plugin')
+    pg.add_argument('--model', required=True, help='HF model ID or exported PHOTON directory')
     pg.add_argument('--adapter', default='')
     pg.add_argument('--no-4bit', action='store_true')
     pg.add_argument('--prompt', default='')
     pg.add_argument('--prompt-file', default='')
     pg.add_argument('--max-new', type=int, default=128)
-    pg.add_argument('--chunk-size', type=int, default=512)
-    pg.add_argument('--restore-blocks', type=int, default=6)
+    pg.add_argument('--chunk-size', type=int, default=None)
+    pg.add_argument('--restore-blocks', type=int, default=None)
+    pg.add_argument('--offload-dtype', choices=['int8', 'bf16'], default=None)
     pg.add_argument('--no-restore', action='store_true')
     pg.add_argument('--baseline', action='store_true')
     pg.set_defaults(func=cmd_generate)

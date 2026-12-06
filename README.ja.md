@@ -7,13 +7,11 @@
 
 ---
 
-## 特徴
-- **元モデル無改変**：4-bit NF4 でも BF16 でもそのまま利用でき、保存するのは小さな FP32 アダプタ（元モデルの 0.3%〜0.6% 程度）だけ。
-- **1/16 階層圧縮 + Sink 保持**：`[先頭 4 Sink（生）| 中間 1/16 圧縮（4×4）| 直近 64 窓（生）]` の構成で、短文プロンプトは自動バイパス（元モデルと完全一致）。
-- **チャンク分割 Prefill + CPU オフロード動的復元**：
-  - 512 トークンごとに Prefill しながら古いブロックを即 1/16 圧縮して GPU に常駐させ、生 KV は CPU RAM へ退避。
-  - 回答直前に **RoPE フリーの中心化（IDF 風）Value ルーティング** で関連度の高い上位ブロックだけを CPU から一瞬で復元し、長文の合言葉検索（Needle-in-a-Haystack）も通します。
-- **ハイブリッドモデル自動対応**：Gemma-4（`sliding_attention` 40 層 + `full_attention` 8 層）のような混在モデルも、`full_attention` 層だけを自動検出して圧縮します。
+## 特徴（v0.2）
+- **単一 `model.safetensors` への変換（`--single-safetensors`）**：元モデルの全シャード＋`photon_plug.*` 重み＋メタデータを **1 本の `model.safetensors`** にストリーミング統合（変換時の RAM 消費は ~8 MiB）。以降は `PhotonEngine.from_pretrained("./出力フォルダ")` 1 行でそのままロードできます。
+- **任意階層の圧縮（`4×4=1/16` / `4×4×4=1/64`）**：`--chunk-sizes` で 2 段・3 段を切り替え可能（v0.1 アダプタも後方互換ロード）。
+- **INT8 対称量子化 CPU オフロード（デフォルト）**：退避した生 KV の CPU RAM と転送量を半減（16K Gemma-4-12B で `132.5 MiB`、Needle 正答率劣化ゼロ）。
+- **元モデル無改変 + Sink 保持 + RoPE フリー中心化 Value ルーティング**：短文プロンプトは自動バイパス、Gemma-4 のようなハイブリッドモデルも `full_attention` 層だけ自動検出して圧縮。
 
 ---
 
@@ -63,27 +61,33 @@ uv tool install "git+https://github.com/kmizu/photon-plugin.git"
 
 ### 1. アダプタをキャリブレーション（約 2 分）
 ```bash
-# 例: Gemma-4-12B (4-bit) 向けの FP32 アダプタを作成
-uv run python eval_needle_rope.py \
+# 例: Gemma-4-12B (4-bit) 向けの FP32 アダプタを作成（1/64 なら --chunk-sizes 4,4,4）
+uv run photon-plugin calibrate \
   --model unsloth/gemma-4-12b-it \
-  --load-4bit \
-  --seq-len 1408 --prefix-len 1280 \
-  --steps 100 --lr 2e-4 --warmup 15 \
-  --tag gemma4_12b
+  --chunk-sizes 4,4 --steps 100 --lr 2e-4 \
+  --out photon_gemma4.safetensors
 ```
 
-### 2. CLI で生成・ベンチマーク
+### 2. 単一の `model.safetensors` に変換（ストリーミング・低 RAM）
 ```bash
-# 通常のテキスト生成（長文ファイルも --prompt-file で指定可能）
-uv run photon-plugin generate \
+uv run photon-plugin export \
   --model unsloth/gemma-4-12b-it \
-  --adapter photon_plug_gemma4_12b.safetensors \
+  --adapter photon_gemma4.safetensors \
+  --out ./gemma4-12b-photon-single \
+  --single-safetensors \
+  --offload-dtype int8
+```
+
+### 3. 変換した単一 safetensors フォルダから直接生成・ベンチマーク
+```bash
+# アダプタ指定なしでそのまま 1 行起動！
+uv run photon-plugin generate \
+  --model ./gemma4-12b-photon-single \
   --prompt "PHOTONの仕組みを3行で教えて。"
 
-# 1K〜32K の速度・VRAM・合言葉ベンチマーク
+# 1K〜256K の速度・VRAM・合言葉ベンチマーク
 uv run photon-plugin benchmark \
-  --model unsloth/gemma-4-12b-it \
-  --adapter photon_plug_gemma4_12b.safetensors \
+  --model ./gemma4-12b-photon-single \
   --lengths 1024,4096,16384,32768 \
   --baseline-max-len 16384 \
   --out bench_gemma4_12b.json

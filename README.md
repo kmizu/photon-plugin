@@ -8,15 +8,13 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 
 ---
 
-## Key Features
+## Key Features (v0.2)
 - **Zero Base-Weight Modification**: Works on any frozen HF CausalLM (4-bit NF4 or BF16), saving only a tiny FP32 adapter (`0.3%–0.6%` of base params).
-- **2-Level Hierarchical KV Compression ($4 \times 4 = 1/16$)**: Attention-weighted `Chunker` + `Context Converter` initialized to exact mean pooling, calibrated in ~20s–135s via KL distillation + recursive cosine loss.
-- **Sink-Preserving Layout**: `[Raw Sink (4) | 1/16 Compressed Middle | Raw Local Window (64)]`.
-- **Streaming Chunked Prefill + CPU-Offloaded Dynamic Restore**:
-  - Prefills long prompts in `512`-token chunks, compressing older blocks to 1/16 on the fly so GPU VRAM stays flat.
-  - Offloads raw KV blocks to CPU RAM and restores only the top-`k` relevant blocks (`<1ms` H2D copy) using **RoPE-free Centered (IDF-like) Value Routing** + neighbor boundary expansion.
+- **Single-Safetensors Export (`--single-safetensors`)**: Streams all base model shards + `photon_plug.*` adapter weights + embedded `__metadata__` into **one single `model.safetensors`** (~8 MiB RAM during conversion) — load directly via `PhotonEngine.from_pretrained("./my-single-st-dir")`.
+- **Arbitrary $L$-Level Hierarchy (`4×4=1/16` or `4×4×4=1/64`)**: General `--chunk-sizes` support for scaling toward 1M-token contexts (backwards-compatible with v0.1 adapters).
+- **INT8 Symmetric CPU Offload (`--offload-dtype int8`, default)**: Cuts CPU RAM and H2D transfer bandwidth in half (e.g. `132.5 MiB` for 16K Gemma-4-12B, `228 MiB` for 16K Qwen2.5-1.5B) with zero Needle accuracy loss.
+- **Sink-Preserving Layout + RoPE-Free Centered Value Routing**: `[Raw Sink (4) | Compressed Middle | Raw Local Window (64)]` with neighbor boundary expansion and short-prompt bitwise bypass.
 - **Automatic Hybrid Architecture Support**: Automatically detects hybrid models like **Gemma-4** (compressing only the 8 `full_attention` layers while preserving `DynamicSlidingWindowLayer` on the 40 `sliding_attention` layers).
-- **Short-Prompt Bitwise Bypass**: Short prompts (`< sink + window + block + query_tail`) bypass compression for exact bitwise parity with the base model.
 
 ---
 
@@ -68,27 +66,32 @@ uv tool install "git+https://github.com/kmizu/photon-plugin.git"
 
 ### CLI (via `uv run`)
 ```bash
-# Calibrate an external FP32 adapter on a frozen model (~2 min)
-uv run python eval_needle_rope.py \
+# 1. Calibrate an external FP32 adapter on a frozen model (~2 min)
+#    Use --chunk-sizes 4,4 (16x) or --chunk-sizes 4,4,4 (64x)
+uv run photon-plugin calibrate \
   --model unsloth/gemma-4-12b-it \
-  --load-4bit \
-  --seq-len 1408 --prefix-len 1280 \
-  --steps 100 --lr 2e-4 --warmup 15 \
-  --tag gemma4_12b
+  --chunk-sizes 4,4 --steps 100 --lr 2e-4 \
+  --out photon_gemma4.safetensors
 
-# Run apples-to-apples 1K-32K benchmark
-uv run photon-plugin benchmark \
+# 2. Convert into a SINGLE model.safetensors (streaming, ~8 MiB RAM)
+uv run photon-plugin export \
   --model unsloth/gemma-4-12b-it \
-  --adapter photon_plug_gemma4_12b.safetensors \
+  --adapter photon_gemma4.safetensors \
+  --out ./gemma4-12b-photon-single \
+  --single-safetensors \
+  --offload-dtype int8
+
+# 3. Generate directly from the single-safetensors directory (no extra adapter flag needed!)
+uv run photon-plugin generate \
+  --model ./gemma4-12b-photon-single \
+  --prompt "Summarize the key ideas of PHOTON."
+
+# 4. Run 1K-256K benchmark (with INT8 CPU offload)
+uv run photon-plugin benchmark \
+  --model ./gemma4-12b-photon-single \
   --lengths 1024,4096,16384,32768 \
   --baseline-max-len 16384 \
   --out bench_gemma4_12b.json
-
-# Generate with saved adapter
-uv run photon-plugin generate \
-  --model unsloth/gemma-4-12b-it \
-  --adapter photon_plug_gemma4_12b.safetensors \
-  --prompt "Summarize the key ideas of PHOTON."
 ```
 
 ### Python API

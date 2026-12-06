@@ -1,18 +1,19 @@
 """PHOTON-Plug: Frozen-weight hierarchical KV-cache compression & restoration adapter.
 
 Inspired by PHOTON (arXiv:2512.20687v2):
-- Level-1 Chunker (C1=4): compresses 4 raw KV slots -> 1 intermediate latent slot
-- Level-2 Chunker (C2=4): compresses 4 Level-1 slots -> 1 coarse global slot (16x total)
+- Arbitrary L-level hierarchical Chunker (default chunk_sizes=(4, 4) -> 16x;
+  also supports L=3 chunk_sizes=(4, 4, 4) -> 64x for 1M-token contexts)
 - Context Converter (U): expands each coarse slot into R effective conditioning KV slots
-- Local Raw Window (W): keeps the most recent W tokens uncompressed
-- Streaming RecGen-style update: overflows from the raw window in blocks of C1*C2=16
-  are compressed into the global cache and discarded from raw storage.
+- Local Raw Window (W) + Raw Sink preservation (keep_sink=4)
+- Hybrid model support: compresses only target_layers (e.g. full_attention in Gemma-4),
+  passing sliding_attention / linear_attention layers through untouched.
 
 All base model weights stay 100% frozen; only this lightweight FP32 adapter is trained
-and saved separately as safetensors.
+and saved separately as safetensors (or bundled via `photon-plugin export`).
 """
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,13 +21,12 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from transformers import DynamicCache
 
 
 def make_like_cache(src: DynamicCache) -> DynamicCache:
     """Create a fresh DynamicCache preserving per-layer types (e.g. DynamicSlidingWindowLayer)."""
-    import copy
     dst = DynamicCache()
     dst.layers = []
     for lay in src.layers:
@@ -59,18 +59,27 @@ class PhotonPlugConfig:
     head_dim: int
     c1: int = 4
     c2: int = 4
+    chunk_sizes: tuple[int, ...] | None = None  # If set, overrides (c1, c2) e.g. (4, 4, 4) for 64x
     r_expand: int = 1
     local_window: int = 64
     keep_sink: int = 4
     target_layers: tuple[int, ...] | None = None  # None = all layers
 
+    def __post_init__(self):
+        if self.chunk_sizes is None:
+            self.chunk_sizes = (self.c1, self.c2)
+        else:
+            self.chunk_sizes = tuple(int(c) for c in self.chunk_sizes)
+            self.c1 = self.chunk_sizes[0]
+            self.c2 = self.chunk_sizes[1] if len(self.chunk_sizes) > 1 else 1
+
     @property
     def chunk_total(self) -> int:
-        return self.c1 * self.c2
+        return math.prod(self.chunk_sizes)
 
     @property
     def compression_ratio(self) -> float:
-        return (self.c1 * self.c2) / self.r_expand
+        return self.chunk_total / self.r_expand
 
     @property
     def active_layers(self) -> tuple[int, ...]:
@@ -80,26 +89,20 @@ class PhotonPlugConfig:
 
 
 class HierarchicalStreamCompressor(nn.Module):
-    """Compresses a single KV tensor stream [B, H, T, D] by factor (C1*C2)/R.
+    """Compresses a single KV tensor stream [B, H, T, D] across arbitrary L hierarchy levels.
 
     Initialized to exact uniform mean pooling (zero-init residual projections)
     so step-0 behavior is already stable and non-destructive.
     """
 
-    def __init__(self, head_dim: int, c1: int = 4, c2: int = 4, r_expand: int = 1):
+    def __init__(self, head_dim: int, chunk_sizes: tuple[int, ...] = (4, 4), r_expand: int = 1):
         super().__init__()
         self.head_dim = head_dim
-        self.c1 = c1
-        self.c2 = c2
+        self.chunk_sizes = tuple(int(c) for c in chunk_sizes)
         self.r_expand = r_expand
 
-        # Level-1: C1 -> 1
-        self.score1 = nn.Linear(head_dim, 1)
-        self.proj1 = nn.Linear(c1 * head_dim, head_dim)
-
-        # Level-2: C2 -> 1
-        self.score2 = nn.Linear(head_dim, 1)
-        self.proj2 = nn.Linear(c2 * head_dim, head_dim)
+        self.scorers = nn.ModuleList([nn.Linear(head_dim, 1) for _ in self.chunk_sizes])
+        self.projs = nn.ModuleList([nn.Linear(c * head_dim, head_dim) for c in self.chunk_sizes])
 
         # Context Converter: 1 -> R
         self.conv_norm = nn.LayerNorm(head_dim)
@@ -109,17 +112,11 @@ class HierarchicalStreamCompressor(nn.Module):
         self._init_identity_like()
 
     def _init_identity_like(self):
-        # Start as pure mean pooling across each chunk
-        nn.init.zeros_(self.score1.weight)
-        nn.init.zeros_(self.score1.bias)
-        nn.init.zeros_(self.proj1.weight)
-        nn.init.zeros_(self.proj1.bias)
-
-        nn.init.zeros_(self.score2.weight)
-        nn.init.zeros_(self.score2.bias)
-        nn.init.zeros_(self.proj2.weight)
-        nn.init.zeros_(self.proj2.bias)
-
+        for s, p in zip(self.scorers, self.projs):
+            nn.init.zeros_(s.weight)
+            nn.init.zeros_(s.bias)
+            nn.init.zeros_(p.weight)
+            nn.init.zeros_(p.bias)
         nn.init.zeros_(self.conv_proj.weight)
         nn.init.zeros_(self.conv_proj.bias)
 
@@ -130,7 +127,6 @@ class HierarchicalStreamCompressor(nn.Module):
         scorer: nn.Linear,
         proj: nn.Linear,
     ) -> torch.Tensor:
-        # x: [B, H, T, D], T divisible by chunk_size
         B, H, T, D = x.shape
         M = T // chunk_size
         chunks = x.view(B, H, M, chunk_size, D)
@@ -139,34 +135,34 @@ class HierarchicalStreamCompressor(nn.Module):
         delta = proj(chunks.reshape(B, H, M, chunk_size * D))
         return pooled + delta
 
-    def encode_hierarchy(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return (level1 [B, H, T/C1, D], level2 [B, H, T/(C1*C2), D])."""
-        x = x.float()
-        x1 = self._chunk_step(x, self.c1, self.score1, self.proj1)
-        x2 = self._chunk_step(x1, self.c2, self.score2, self.proj2)
-        return x1, x2
+    def encode_hierarchy(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """Return list of latent streams [level_1, level_2, ..., level_L]."""
+        cur = x.float()
+        levels = []
+        for c, scorer, proj in zip(self.chunk_sizes, self.scorers, self.projs):
+            cur = self._chunk_step(cur, c, scorer, proj)
+            levels.append(cur)
+        return levels
 
-    def convert(self, x2: torch.Tensor) -> torch.Tensor:
-        """Expand level-2 coarse latents [B, H, M2, D] -> [B, H, M2*R, D]."""
-        B, H, M2, D = x2.shape
-        delta = self.conv_proj(self.conv_norm(x2)).view(B, H, M2, self.r_expand, D)
-        base = x2.unsqueeze(-2).expand(B, H, M2, self.r_expand, D)
-        out = (base + delta).reshape(B, H, M2 * self.r_expand, D)
+    def convert(self, x_top: torch.Tensor) -> torch.Tensor:
+        """Expand top-level coarse latents [B, H, M_L, D] -> [B, H, M_L*R, D]."""
+        B, H, M_top, D = x_top.shape
+        delta = self.conv_proj(self.conv_norm(x_top)).view(B, H, M_top, self.r_expand, D)
+        base = x_top.unsqueeze(-2).expand(B, H, M_top, self.r_expand, D)
+        out = (base + delta).reshape(B, H, M_top * self.r_expand, D)
         return out * self.out_scale
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compress [B, H, T, D] -> ([B, H, T/(C1*C2)*R, D], rec_loss)."""
+        """Compress [B, H, T, D] -> ([B, H, T/prod(C)*R, D], rec_loss)."""
         orig_dtype = x.dtype
-        _, x2 = self.encode_hierarchy(x)
-        out = self.convert(x2)
+        levels = self.encode_hierarchy(x)
+        out = self.convert(levels[-1])
 
-        # Recursive consistency proxy: compare mean of each original C1*C2 block
-        # against the mean of its R converted slots (cosine distance).
         B, H, T, D = x.shape
-        block = self.c1 * self.c2
-        M2 = T // block
-        orig_mean = x.float().view(B, H, M2, block, D).mean(dim=-2)
-        rec_mean = out.view(B, H, M2, self.r_expand, D).mean(dim=-2)
+        block = math.prod(self.chunk_sizes)
+        M_top = T // block
+        orig_mean = x.float().view(B, H, M_top, block, D).mean(dim=-2)
+        rec_mean = out.view(B, H, M_top, self.r_expand, D).mean(dim=-2)
         rec_loss = (1.0 - F.cosine_similarity(rec_mean, orig_mean, dim=-1)).mean()
 
         return out.to(orig_dtype), rec_loss
@@ -177,8 +173,8 @@ class LayerPhotonAdapter(nn.Module):
 
     def __init__(self, cfg: PhotonPlugConfig):
         super().__init__()
-        self.k_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.c1, cfg.c2, cfg.r_expand)
-        self.v_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.c1, cfg.c2, cfg.r_expand)
+        self.k_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.chunk_sizes, cfg.r_expand)
+        self.v_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.chunk_sizes, cfg.r_expand)
 
     def forward(
         self, k: torch.Tensor, v: torch.Tensor
@@ -186,6 +182,20 @@ class LayerPhotonAdapter(nn.Module):
         k_c, k_rec = self.k_comp(k)
         v_c, v_rec = self.v_comp(v)
         return k_c, v_c, 0.5 * (k_rec + v_rec)
+
+
+def _upgrade_legacy_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Map v0.1 keys (score1/score2/proj1/proj2) to v0.2 ModuleList keys (scorers.0/1, projs.0/1)."""
+    out = {}
+    for k, v in sd.items():
+        nk = (
+            k.replace('.score1.', '.scorers.0.')
+            .replace('.score2.', '.scorers.1.')
+            .replace('.proj1.', '.projs.0.')
+            .replace('.proj2.', '.projs.1.')
+        )
+        out[nk] = v
+    return out
 
 
 class PhotonPlug(nn.Module):
@@ -205,11 +215,11 @@ class PhotonPlug(nn.Module):
         model_config,
         c1: int = 4,
         c2: int = 4,
+        chunk_sizes: tuple[int, ...] | None = None,
         r_expand: int = 1,
         local_window: int = 64,
         keep_sink: int = 4,
     ) -> 'PhotonPlug':
-        # Support multimodal wrapper configs (e.g. Gemma4Unified)
         tcfg = getattr(model_config, 'text_config', model_config)
         n_layers = getattr(tcfg, 'num_hidden_layers', None) or getattr(tcfg, 'n_layer')
         n_heads = getattr(tcfg, 'num_attention_heads', None) or getattr(tcfg, 'n_head')
@@ -235,6 +245,7 @@ class PhotonPlug(nn.Module):
             head_dim=head_dim,
             c1=c1,
             c2=c2,
+            chunk_sizes=chunk_sizes,
             r_expand=r_expand,
             local_window=local_window,
             keep_sink=keep_sink,
@@ -248,10 +259,7 @@ class PhotonPlug(nn.Module):
         keep_tail: int | None = None,
         keep_sink: int | None = None,
     ) -> tuple[DynamicCache, torch.Tensor, dict]:
-        """Compress the middle of a DynamicCache: [raw sink | 1/16 compressed middle | raw tail].
-
-        Non-target layers (e.g. sliding_attention in Gemma 4) are passed through untouched.
-        """
+        """Compress the middle of a DynamicCache: [raw sink | compressed middle | raw tail]."""
         if keep_tail is None:
             keep_tail = self.cfg.local_window
         if keep_sink is None:
@@ -329,11 +337,13 @@ class PhotonPlug(nn.Module):
     def save_adapter(self, path: str | Path):
         path = Path(path)
         meta = {
+            'format_version': '2',
             'n_layers': str(self.cfg.n_layers),
             'n_kv_heads': str(self.cfg.n_kv_heads),
             'head_dim': str(self.cfg.head_dim),
             'c1': str(self.cfg.c1),
             'c2': str(self.cfg.c2),
+            'chunk_sizes': ','.join(map(str, self.cfg.chunk_sizes)),
             'r_expand': str(self.cfg.r_expand),
             'local_window': str(self.cfg.local_window),
             'keep_sink': str(self.cfg.keep_sink),
@@ -343,24 +353,51 @@ class PhotonPlug(nn.Module):
 
     @classmethod
     def load_adapter(cls, path: str | Path, device: str = 'cpu') -> 'PhotonPlug':
+        import json
         from safetensors import safe_open
         with safe_open(str(path), framework='pt', device=device) as f:
-            meta = f.metadata()
+            meta = f.metadata() or {}
+            if meta.get('photon_format') == 'single-safetensors-v1':
+                prefix = meta.get('photon_prefix', 'photon_plug.')
+                acfg = json.loads(meta['photon_adapter_config'])
+                tl = acfg.get('target_layers')
+                cfg = PhotonPlugConfig(
+                    n_layers=int(acfg['n_layers']),
+                    n_kv_heads=int(acfg['n_kv_heads']),
+                    head_dim=int(acfg['head_dim']),
+                    chunk_sizes=tuple(int(x) for x in acfg['chunk_sizes']),
+                    r_expand=int(acfg['r_expand']),
+                    local_window=int(acfg['local_window']),
+                    keep_sink=int(acfg['keep_sink']),
+                    target_layers=None if tl is None else tuple(int(x) for x in tl),
+                )
+                mod = cls(cfg).to(device)
+                sd = _upgrade_legacy_state_dict({
+                    k[len(prefix):]: f.get_tensor(k)
+                    for k in f.keys()
+                    if k.startswith(prefix)
+                })
+                mod.load_state_dict(sd)
+                return mod
+
             tl_str = meta.get('target_layers', '')
             target_layers = tuple(int(x) for x in tl_str.split(',') if x) if tl_str else None
+            cs_str = meta.get('chunk_sizes', '')
+            chunk_sizes = tuple(int(x) for x in cs_str.split(',') if x) if cs_str else None
             cfg = PhotonPlugConfig(
                 n_layers=int(meta['n_layers']),
                 n_kv_heads=int(meta['n_kv_heads']),
                 head_dim=int(meta['head_dim']),
                 c1=int(meta['c1']),
                 c2=int(meta['c2']),
+                chunk_sizes=chunk_sizes,
                 r_expand=int(meta['r_expand']),
                 local_window=int(meta['local_window']),
                 keep_sink=int(meta.get('keep_sink', '0')),
                 target_layers=target_layers,
             )
             mod = cls(cfg).to(device)
-            sd = {k: f.get_tensor(k) for k in f.keys()}
+            sd = _upgrade_legacy_state_dict({k: f.get_tensor(k) for k in f.keys()})
             mod.load_state_dict(sd)
         return mod
 
@@ -405,16 +442,16 @@ def streaming_generate_photon(
         generated.append(next_token)
         true_pos += 1
 
-        # RecGen-style streaming flush when raw tail overflows by `block` tokens
         prefix_slots = sink_len + n_compressed_slots
         raw_len = cache.layers[first_active].keys.shape[2] - prefix_slots
         if raw_len >= window + block:
-            updated = DynamicCache()
+            updated = make_like_cache(cache)
             for i in range(plug.cfg.n_layers):
-                k = cache.layers[i].keys
-                v = cache.layers[i].values
+                src_lay = cache.layers[i]
+                k = src_lay.keys
+                v = src_lay.values
                 if i not in plug.active_set:
-                    updated.update(k, v, i)
+                    set_layer_kv(updated, i, k, v, src_layer=src_lay)
                     continue
                 adapter = plug.adapters[str(i)]
                 k_pre = k[:, :, :prefix_slots, :]
@@ -424,10 +461,10 @@ def streaming_generate_photon(
                 k_tail = k[:, :, prefix_slots + block:, :]
                 v_tail = v[:, :, prefix_slots + block:, :]
                 k_new, v_new, _ = adapter(k_chunk, v_chunk)
-                updated.update(
+                set_layer_kv(
+                    updated, i,
                     torch.cat([k_pre, k_new, k_tail], dim=2),
                     torch.cat([v_pre, v_new, v_tail], dim=2),
-                    i,
                 )
             cache = updated
             n_compressed_slots += plug.cfg.r_expand

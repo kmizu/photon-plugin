@@ -1,17 +1,23 @@
 """PhotonEngine: Production-grade scaffold for frozen-weight PHOTON KV compression.
 
-Features:
+Features (v0.2):
 - Streaming Chunked Prefill: processes long prompts in fixed chunks (e.g. 512 tokens),
-  compressing older blocks (C1*C2=16 -> 1) on the fly so GPU KV stays bounded.
-- CPU-Offloaded Raw Block Store: offloads compressed blocks' raw KV to CPU RAM (bf16),
-  and restores only top-k relevant blocks (<1ms H2D copy) via RoPE-free Value routing.
-- Automatic Hybrid Support: works seamlessly on both Pure Transformers (Qwen2.5, Llama, GPT-2)
-  and Hybrid Sliding+Full models (Gemma-4), preserving DynamicSlidingWindowLayer state.
-- Accurate CUDA Profiling: synchronized TTFT, decode tok/s, total latency, peak VRAM, KV slots.
+  compressing older blocks (1/16 or 1/64) on the fly so GPU VRAM stays bounded.
+- INT8 / BF16 CPU-Offloaded Raw Block Store: offloads compressed blocks' raw KV to CPU RAM
+  with optional per-token symmetric INT8 quantization (50% RAM & bandwidth savings),
+  and restores only top-k relevant blocks (<1ms H2D copy) via RoPE-free Centered Value Routing.
+- Self-Contained Safetensors Export & Load: `export_photon_model()` creates a distributable
+  directory (bundled safetensors weights or lightweight adapter-only reference) loadable via
+  `PhotonEngine.from_pretrained("./my-photon-model")`.
+- Automatic Hybrid Support: Pure Transformers (Qwen2.5, Llama, GPT-2) and Hybrid models (Gemma-4).
 """
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
+import os
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -39,6 +45,8 @@ class GenerationStats:
     kv_reduction_pct: float
     restored_blocks: int = 0
     offloaded_blocks: int = 0
+    offload_dtype: str = 'int8'
+    cpu_offload_mib: float = 0.0
     status: str = 'ok'
     error: str = ''
 
@@ -72,6 +80,122 @@ def peak_vram_mib(device: torch.device | str) -> float:
     return 0.0
 
 
+def pack_kv_cpu(t: torch.Tensor, offload_dtype: str) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Pack a raw KV block [B, H, block, D] to CPU RAM in int8 (symmetric) or bf16."""
+    if offload_dtype == 'int8':
+        tf = t.float()
+        scale = tf.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+        q = (tf / scale).round().clamp(-127, 127).to(torch.int8)
+        return q.to('cpu', non_blocking=True), scale.to('cpu', dtype=torch.float16, non_blocking=True)
+    return t.to('cpu', dtype=torch.bfloat16, non_blocking=True), None
+
+
+def unpack_kv_gpu(packed: tuple[torch.Tensor, torch.Tensor | None], device: torch.device, target_dtype: torch.dtype) -> torch.Tensor:
+    """Restore a packed CPU KV block back to GPU in target_dtype."""
+    q, scale = packed
+    if scale is not None:
+        return q.to(device, dtype=target_dtype, non_blocking=True) * scale.to(device, dtype=target_dtype, non_blocking=True)
+    return q.to(device, dtype=target_dtype, non_blocking=True)
+
+
+def packed_nbytes(packed: tuple[torch.Tensor, torch.Tensor | None]) -> int:
+    q, scale = packed
+    return q.numel() * q.element_size() + (0 if scale is None else scale.numel() * scale.element_size())
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def export_photon_model(
+    model_id_or_dir: str,
+    adapter_path: str | Path,
+    out_dir: str | Path,
+    bundle_weights: bool = False,
+    chunk_size: int = 512,
+    restore_blocks: int = 8,
+    query_tail: int = 24,
+    offload_dtype: str = 'int8',
+) -> dict[str, Any]:
+    """Export a PHOTON-converted model package to `out_dir`.
+
+    - Default (`bundle_weights=False`): writes a lightweight self-describing directory
+      containing `photon_adapter.safetensors`, `photon_config.json`, and `photon_manifest.json`
+      referencing `base_model`.
+    - Bundled (`bundle_weights=True`): also links/copies the base model's safetensors shards,
+      config, and tokenizer into `out_dir` (never mutating source files), producing a 100%
+      self-contained safetensors directory loadable offline via `PhotonEngine.from_pretrained(out_dir)`.
+    """
+    adapter_path = Path(adapter_path).resolve()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Validate adapter loads cleanly and read its metadata
+    plug = PhotonPlug.load_adapter(adapter_path, device='cpu')
+    dst_adapter = out_dir / 'photon_adapter.safetensors'
+    if adapter_path != dst_adapter:
+        shutil.copy2(adapter_path, dst_adapter)
+
+    bundled_files: list[str] = []
+    base_model_ref = model_id_or_dir
+    if bundle_weights:
+        src_dir = Path(model_id_or_dir)
+        if not src_dir.exists():
+            from huggingface_hub import snapshot_download
+            src_dir = Path(snapshot_download(model_id_or_dir, local_files_only=False))
+        for item in src_dir.iterdir():
+            if item.is_dir() or item.name.startswith('.'):
+                continue
+            if item.suffix in ('.safetensors', '.json', '.jinja', '.model', '.txt') or item.name in ('LICENSE', 'README.md'):
+                dst_file = out_dir / item.name
+                if not dst_file.exists():
+                    try:
+                        os.link(item.resolve(), dst_file)
+                    except OSError:
+                        shutil.copy2(item.resolve(), dst_file)
+                bundled_files.append(item.name)
+        base_model_ref = '.'
+
+    photon_cfg = {
+        'format': 'photon-plugin-v2',
+        'base_model': base_model_ref,
+        'original_model_id': model_id_or_dir,
+        'bundled_weights': bundle_weights,
+        'adapter_file': 'photon_adapter.safetensors',
+        'runtime_defaults': {
+            'chunk_size': chunk_size,
+            'restore_blocks': restore_blocks,
+            'query_tail': query_tail,
+            'offload_dtype': offload_dtype,
+        },
+        'adapter_config': {
+            'n_layers': plug.cfg.n_layers,
+            'n_kv_heads': plug.cfg.n_kv_heads,
+            'head_dim': plug.cfg.head_dim,
+            'chunk_sizes': list(plug.cfg.chunk_sizes),
+            'r_expand': plug.cfg.r_expand,
+            'local_window': plug.cfg.local_window,
+            'keep_sink': plug.cfg.keep_sink,
+            'target_layers': None if plug.cfg.target_layers is None else list(plug.cfg.target_layers),
+        },
+    }
+    (out_dir / 'photon_config.json').write_text(json.dumps(photon_cfg, indent=2), encoding='utf-8')
+
+    manifest = {
+        'adapter_file': 'photon_adapter.safetensors',
+        'adapter_bytes': dst_adapter.stat().st_size,
+        'adapter_sha256': sha256_file(dst_adapter),
+        'bundled_weights': bundle_weights,
+        'bundled_files': sorted(bundled_files),
+    }
+    (out_dir / 'photon_manifest.json').write_text(json.dumps(manifest, indent=2), encoding='utf-8')
+    return {'out_dir': str(out_dir), 'config': photon_cfg, 'manifest': manifest}
+
+
 class PhotonEngine:
     """Unified inference & benchmarking engine wrapping any frozen HF CausalLM + PHOTON-Plug."""
 
@@ -81,8 +205,9 @@ class PhotonEngine:
         tokenizer,
         plug: PhotonPlug,
         chunk_size: int = 512,
-        restore_blocks: int = 6,
-        query_tail: int = 32,
+        restore_blocks: int = 8,
+        query_tail: int = 24,
+        offload_dtype: str = 'int8',
     ):
         self.model = model.eval()
         self.tok = tokenizer
@@ -91,25 +216,67 @@ class PhotonEngine:
         self.chunk_size = chunk_size
         self.restore_blocks = restore_blocks
         self.query_tail = query_tail
+        self.offload_dtype = offload_dtype
         self.first_active = plug.cfg.active_layers[0]
 
     @classmethod
     def from_pretrained(
         cls,
-        model_id: str,
+        model_id: str | Path,
         adapter_path: str | Path | None = None,
         load_4bit: bool = True,
         c1: int = 4,
         c2: int = 4,
+        chunk_sizes: tuple[int, ...] | None = None,
         r_expand: int = 1,
         local_window: int = 64,
         keep_sink: int = 4,
-        chunk_size: int = 512,
-        restore_blocks: int = 6,
-        query_tail: int = 32,
+        chunk_size: int | None = None,
+        restore_blocks: int | None = None,
+        query_tail: int | None = None,
+        offload_dtype: str | None = None,
         device: str = 'cuda',
     ) -> 'PhotonEngine':
-        tok = AutoTokenizer.from_pretrained(model_id)
+        # Auto-detect exported PHOTON directory:
+        # 1) Single-safetensors format (`model.safetensors` with embedded photon_format metadata)
+        # 2) Directory package (`photon_config.json` + `photon_adapter.safetensors`)
+        p = Path(str(model_id))
+        single_st = p / 'model.safetensors' if p.is_dir() else None
+        detected_single = False
+        if single_st is not None and single_st.exists():
+            from safetensors import safe_open
+            with safe_open(str(single_st), framework='pt', device='cpu') as f:
+                meta = f.metadata() or {}
+            if meta.get('photon_format') == 'single-safetensors-v1':
+                detected_single = True
+                resolved_model = str(p)
+                if adapter_path is None:
+                    adapter_path = single_st
+                rd = json.loads(meta.get('photon_runtime_defaults', '{}'))
+                chunk_size = chunk_size if chunk_size is not None else rd.get('chunk_size', 512)
+                restore_blocks = restore_blocks if restore_blocks is not None else rd.get('restore_blocks', 8)
+                query_tail = query_tail if query_tail is not None else rd.get('query_tail', 24)
+                offload_dtype = offload_dtype if offload_dtype is not None else rd.get('offload_dtype', 'int8')
+
+        if not detected_single and p.is_dir() and (p / 'photon_config.json').exists():
+            pcfg = json.loads((p / 'photon_config.json').read_text(encoding='utf-8'))
+            base_ref = pcfg['base_model']
+            resolved_model = str(p) if base_ref == '.' else base_ref
+            if adapter_path is None:
+                adapter_path = p / pcfg['adapter_file']
+            rd = pcfg.get('runtime_defaults', {})
+            chunk_size = chunk_size if chunk_size is not None else rd.get('chunk_size', 512)
+            restore_blocks = restore_blocks if restore_blocks is not None else rd.get('restore_blocks', 8)
+            query_tail = query_tail if query_tail is not None else rd.get('query_tail', 24)
+            offload_dtype = offload_dtype if offload_dtype is not None else rd.get('offload_dtype', 'int8')
+        elif not detected_single:
+            resolved_model = str(model_id)
+            chunk_size = 512 if chunk_size is None else chunk_size
+            restore_blocks = 8 if restore_blocks is None else restore_blocks
+            query_tail = 24 if query_tail is None else query_tail
+            offload_dtype = 'int8' if offload_dtype is None else offload_dtype
+
+        tok = AutoTokenizer.from_pretrained(resolved_model)
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
 
@@ -121,23 +288,25 @@ class PhotonEngine:
                 bnb_4bit_use_double_quant=True,
             )
             model = AutoModelForCausalLM.from_pretrained(
-                model_id,
+                resolved_model,
                 dtype=torch.bfloat16,
                 device_map={'': 0},
                 quantization_config=quant,
                 low_cpu_mem_usage=True,
+                use_kernels=False,
             ).eval()
         else:
             dtype = torch.bfloat16 if device.startswith('cuda') else torch.float32
             model = AutoModelForCausalLM.from_pretrained(
-                model_id,
+                resolved_model,
                 dtype=dtype,
                 device_map={'': 0} if device.startswith('cuda') else None,
                 low_cpu_mem_usage=True,
+                use_kernels=False,
             ).eval()
 
-        for p in model.parameters():
-            p.requires_grad_(False)
+        for param in model.parameters():
+            param.requires_grad_(False)
 
         actual_device = next(model.parameters()).device
         if adapter_path is not None and str(adapter_path):
@@ -147,6 +316,7 @@ class PhotonEngine:
                 model.config,
                 c1=c1,
                 c2=c2,
+                chunk_sizes=chunk_sizes,
                 r_expand=r_expand,
                 local_window=local_window,
                 keep_sink=keep_sink,
@@ -159,6 +329,7 @@ class PhotonEngine:
             chunk_size=chunk_size,
             restore_blocks=restore_blocks,
             query_tail=query_tail,
+            offload_dtype=offload_dtype,
         )
 
     def format_chat(self, user_text: str, system_text: str | None = None) -> str:
@@ -186,7 +357,6 @@ class PhotonEngine:
             gpu_sync(self.device)
             t_start = time.perf_counter()
 
-            # Full prefill
             out = self.model(input_ids=input_ids, use_cache=True)
             cache = out.past_key_values
             next_tok = out.logits[:, -1:, :].argmax(dim=-1)
@@ -229,25 +399,17 @@ class PhotonEngine:
                 peak_vram_mib=peak_vram_mib(self.device),
                 final_kv_slots=final_kv,
                 kv_reduction_pct=0.0,
+                offload_dtype='none',
             )
             del cache, out
             return text, stats
         except torch.cuda.OutOfMemoryError as e:
             reset_vram(self.device)
             return '', GenerationStats(
-                mode='baseline',
-                prompt_tokens=T,
-                generated_tokens=0,
-                ttft_s=0.0,
-                decode_s=0.0,
-                total_s=0.0,
-                prefill_tok_s=0.0,
-                decode_tok_s=0.0,
-                peak_vram_mib=peak_vram_mib(self.device),
-                final_kv_slots=0,
-                kv_reduction_pct=0.0,
-                status='OOM',
-                error=str(e)[:200],
+                mode='baseline', prompt_tokens=T, generated_tokens=0,
+                ttft_s=0.0, decode_s=0.0, total_s=0.0, prefill_tok_s=0.0, decode_tok_s=0.0,
+                peak_vram_mib=peak_vram_mib(self.device), final_kv_slots=0, kv_reduction_pct=0.0,
+                offload_dtype='none', status='OOM', error=str(e)[:200],
             )
 
     @torch.inference_mode()
@@ -255,24 +417,16 @@ class PhotonEngine:
         self,
         pre_ids: torch.Tensor,
         offload_raw: bool = True,
-    ) -> tuple[DynamicCache, dict[int, list[tuple[torch.Tensor, torch.Tensor]]], int, int]:
-        """Process pre_ids in chunks of self.chunk_size, compressing older blocks to 1/16 on the fly.
-
-        Returns:
-            cache: GPU DynamicCache holding [sink | compressed blocks | raw tail]
-            offloaded: {layer_idx: [(k_cpu_bf16, v_cpu_bf16), ...]} per compressed block
-            sink_len: actual raw sink tokens kept
-            n_comp_blocks: number of 16-token blocks compressed
-        """
+    ) -> tuple[DynamicCache, dict[int, list[tuple[Any, Any]]], int, int, int]:
+        """Process pre_ids in chunks, compressing older blocks on the fly and offloading raw KV to CPU."""
         B, T_pre = pre_ids.shape
         block = self.plug.cfg.chunk_total
         keep_sink = self.plug.cfg.keep_sink
         keep_tail = self.plug.cfg.local_window
 
         cache = None
-        offloaded: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {
-            i: [] for i in self.plug.cfg.active_layers
-        }
+        offloaded: dict[int, list[tuple[Any, Any]]] = {i: [] for i in self.plug.cfg.active_layers}
+        offload_bytes = 0
         sink_len = 0
         n_comp_blocks = 0
         r = self.plug.cfg.r_expand
@@ -294,7 +448,6 @@ class PhotonEngine:
             if sink_len == 0:
                 sink_len = min(keep_sink, cache.layers[self.first_active].keys.shape[2])
 
-            # Check how many raw tokens sit after [sink | compressed_slots]
             prefix_slots = sink_len + n_comp_blocks * r
             cur_len = cache.layers[self.first_active].keys.shape[2]
             raw_len = cur_len - prefix_slots
@@ -310,44 +463,44 @@ class PhotonEngine:
                         set_layer_kv(new_cache, i, src_lay.keys, src_lay.values, src_layer=src_lay)
                         continue
 
-                    k = src_lay.keys
-                    v = src_lay.values
-                    k_pre = k[:, :, :prefix_slots, :]
-                    v_pre = v[:, :, :prefix_slots, :]
+                    k, v = src_lay.keys, src_lay.values
+                    k_pre, v_pre = k[:, :, :prefix_slots, :], v[:, :, :prefix_slots, :]
                     k_mid = k[:, :, prefix_slots:prefix_slots + flush_tokens, :]
                     v_mid = v[:, :, prefix_slots:prefix_slots + flush_tokens, :]
                     k_tail = k[:, :, prefix_slots + flush_tokens:, :]
                     v_tail = v[:, :, prefix_slots + flush_tokens:, :]
 
                     if offload_raw:
-                        # Store each 16-token block on CPU RAM in bf16 for fast on-demand restoration
                         for b in range(n_flush):
                             s0 = b * block
-                            kb = k_mid[:, :, s0:s0 + block, :].to('cpu', dtype=torch.bfloat16, non_blocking=True)
-                            vb = v_mid[:, :, s0:s0 + block, :].to('cpu', dtype=torch.bfloat16, non_blocking=True)
-                            offloaded[i].append((kb, vb))
+                            pk = pack_kv_cpu(k_mid[:, :, s0:s0 + block, :], self.offload_dtype)
+                            pv = pack_kv_cpu(v_mid[:, :, s0:s0 + block, :], self.offload_dtype)
+                            offload_bytes += packed_nbytes(pk) + packed_nbytes(pv)
+                            offloaded[i].append((pk, pv))
 
                     k_c, v_c, _ = self.plug.adapters[str(i)](k_mid, v_mid)
-                    k_out = torch.cat([k_pre, k_c, k_tail], dim=2)
-                    v_out = torch.cat([v_pre, v_c, v_tail], dim=2)
-                    set_layer_kv(new_cache, i, k_out, v_out)
+                    set_layer_kv(
+                        new_cache, i,
+                        torch.cat([k_pre, k_c, k_tail], dim=2),
+                        torch.cat([v_pre, v_c, v_tail], dim=2),
+                    )
 
                 cache = new_cache
                 n_comp_blocks += n_flush
 
-        return cache, offloaded, sink_len, n_comp_blocks
+        return cache, offloaded, sink_len, n_comp_blocks, offload_bytes
 
     @torch.inference_mode()
     def _restore_top_blocks(
         self,
         comp_cache: DynamicCache,
-        offloaded: dict[int, list[tuple[torch.Tensor, torch.Tensor]]],
+        offloaded: dict[int, list[tuple[Any, Any]]],
         q_ids: torch.Tensor,
         T_pre: int,
         sink_len: int,
         n_comp_blocks: int,
     ) -> tuple[DynamicCache, list[int]]:
-        """RoPE-free Value routing over 1/16 coarse cache -> H2D restore only top-k blocks from CPU."""
+        """RoPE-free Centered Value Routing over coarse cache -> H2D restore top-k blocks from CPU."""
         if n_comp_blocks == 0 or self.restore_blocks <= 0:
             return comp_cache, []
 
@@ -355,7 +508,6 @@ class PhotonEngine:
         comp_len = comp_cache.layers[self.first_active].keys.shape[2]
         pos_q = torch.arange(T_pre, T_pre + S_q, dtype=torch.long, device=self.device).unsqueeze(0)
 
-        # Probe pass to obtain question-side Values
         probe_cache = clone_cache(comp_cache)
         _ = self.model(input_ids=q_ids, past_key_values=probe_cache, position_ids=pos_q, use_cache=True)
 
@@ -365,16 +517,13 @@ class PhotonEngine:
             v_coarse = comp_cache.layers[i].values[0, :, sink_len:sink_len + n_comp_blocks * r, :].float()
             v_coarse = v_coarse.view(-1, n_comp_blocks, r, v_coarse.shape[-1]).mean(dim=2)
             v_q = probe_cache.layers[i].values[0, :, comp_len:, :].float()
-            # Centered (IDF-like) cosine similarity: subtract per-query-token mean across all blocks
-            # so common/filler tokens cancel out and rare needle-matching tokens spike!
             sim = torch.einsum(
                 'hbd,hqd->hbq', F.normalize(v_coarse, dim=-1), F.normalize(v_q, dim=-1)
-            )  # [H, n_blocks, S_q]
+            )
             sim_centered = sim - sim.mean(dim=1, keepdim=True)
             block_scores += sim_centered.max(dim=-1).values.mean(dim=0)
         del probe_cache
 
-        # Top peaks + neighbor (+1) expansion to prevent 16-token chunk boundary splits
         n_peaks = max(1, self.restore_blocks // 2)
         peaks = torch.topk(block_scores, min(n_peaks, n_comp_blocks)).indices.tolist()
         top_set = set()
@@ -388,7 +537,6 @@ class PhotonEngine:
             top_set.add(b)
         top_idx = sorted(top_set)
 
-        # Splice only the chosen CPU-offloaded raw blocks into GPU cache
         restored = make_like_cache(comp_cache)
         tail_start = sink_len + n_comp_blocks * r
         for i in range(self.plug.cfg.n_layers):
@@ -396,17 +544,16 @@ class PhotonEngine:
             if i not in self.plug.active_set:
                 set_layer_kv(restored, i, src_lay.keys, src_lay.values, src_layer=src_lay)
                 continue
-            k_comp = src_lay.keys
-            v_comp = src_lay.values
+            k_comp, v_comp = src_lay.keys, src_lay.values
             target_dtype = k_comp.dtype
 
             k_parts = [k_comp[:, :, :sink_len, :]] if sink_len > 0 else []
             v_parts = [v_comp[:, :, :sink_len, :]] if sink_len > 0 else []
             for b in range(n_comp_blocks):
                 if b in top_set:
-                    kb_cpu, vb_cpu = offloaded[i][b]
-                    k_parts.append(kb_cpu.to(self.device, dtype=target_dtype, non_blocking=True))
-                    v_parts.append(vb_cpu.to(self.device, dtype=target_dtype, non_blocking=True))
+                    pk, pv = offloaded[i][b]
+                    k_parts.append(unpack_kv_gpu(pk, self.device, target_dtype))
+                    v_parts.append(unpack_kv_gpu(pv, self.device, target_dtype))
                 else:
                     c0 = sink_len + b * r
                     k_parts.append(k_comp[:, :, c0:c0 + r, :])
@@ -425,7 +572,7 @@ class PhotonEngine:
         max_new_tokens: int = 64,
         use_restore: bool = True,
     ) -> tuple[str, GenerationStats]:
-        """PHOTON-Plug chunked prefill + 1/16 KV compression + optional CPU-offloaded dynamic restore."""
+        """PHOTON-Plug chunked prefill + hierarchical KV compression + optional CPU-offloaded restore."""
         reset_vram(self.device)
         input_ids = input_ids.to(self.device)
         B, T = input_ids.shape
@@ -434,7 +581,6 @@ class PhotonEngine:
         keep_sink = self.plug.cfg.keep_sink
         keep_tail = self.plug.cfg.local_window
 
-        # Short-prompt bypass: exact bitwise match with baseline when no compression applies
         min_compress_len = keep_sink + keep_tail + block + self.query_tail
         if T < min_compress_len:
             text, stats = self.generate_baseline(input_ids, max_new_tokens=max_new_tokens)
@@ -450,21 +596,17 @@ class PhotonEngine:
             q_ids = input_ids[:, -q_tail:]
             T_pre = pre_ids.shape[1]
 
-            # 1. Chunked streaming prefill & on-the-fly 1/16 compression
-            cache, offloaded, sink_len, n_comp_blocks = self._chunked_prefill_compress(
+            cache, offloaded, sink_len, n_comp_blocks, offload_bytes = self._chunked_prefill_compress(
                 pre_ids, offload_raw=use_restore
             )
 
-            # 2. Optional dynamic block restoration from CPU RAM
             restored_idx: list[int] = []
             if use_restore and n_comp_blocks > 0:
                 cache, restored_idx = self._restore_top_blocks(
                     cache, offloaded, q_ids, T_pre, sink_len, n_comp_blocks
                 )
-            # Free CPU offloaded store once routing is done (single-turn)
             del offloaded
 
-            # 3. Feed query tail through compressed/restored cache to get first output token
             pos_q = torch.arange(T_pre, T, dtype=torch.long, device=self.device).unsqueeze(0)
             q_out = self.model(input_ids=q_ids, past_key_values=cache, position_ids=pos_q, use_cache=True)
             cache = q_out.past_key_values
@@ -472,11 +614,9 @@ class PhotonEngine:
             gpu_sync(self.device)
             t_first = time.perf_counter()
 
-            # 4. Autoregressive decode with streaming RecGen-style flush on raw-tail overflow
             generated = [next_tok]
             cur_pos = T
             r = self.plug.cfg.r_expand
-            # Number of fixed prefix slots before raw tail (sink + compressed + restored raw blocks)
             n_restored = len(restored_idx)
             fixed_prefix_slots = sink_len + (n_comp_blocks - n_restored) * r + n_restored * block
 
@@ -494,7 +634,6 @@ class PhotonEngine:
                 generated.append(next_tok)
                 cur_pos += 1
 
-                # Streaming flush if raw tail overflows
                 raw_len = cache.layers[self.first_active].keys.shape[2] - fixed_prefix_slots
                 if raw_len >= keep_tail + block + q_tail:
                     new_cache = make_like_cache(cache)
@@ -504,8 +643,7 @@ class PhotonEngine:
                             set_layer_kv(new_cache, i, src_lay.keys, src_lay.values, src_layer=src_lay)
                             continue
                         k, v = src_lay.keys, src_lay.values
-                        k_pre = k[:, :, :fixed_prefix_slots, :]
-                        v_pre = v[:, :, :fixed_prefix_slots, :]
+                        k_pre, v_pre = k[:, :, :fixed_prefix_slots, :], v[:, :, :fixed_prefix_slots, :]
                         k_chunk = k[:, :, fixed_prefix_slots:fixed_prefix_slots + block, :]
                         v_chunk = v[:, :, fixed_prefix_slots:fixed_prefix_slots + block, :]
                         k_tail = k[:, :, fixed_prefix_slots + block:, :]
@@ -543,6 +681,8 @@ class PhotonEngine:
                 kv_reduction_pct=red_pct,
                 restored_blocks=len(restored_idx),
                 offloaded_blocks=n_comp_blocks,
+                offload_dtype=self.offload_dtype if use_restore else 'none',
+                cpu_offload_mib=round(offload_bytes / (1024 ** 2), 2),
             )
             del cache, q_out
             return text, stats
@@ -550,16 +690,8 @@ class PhotonEngine:
             reset_vram(self.device)
             return '', GenerationStats(
                 mode='photon_restore' if use_restore else 'photon_compress',
-                prompt_tokens=T,
-                generated_tokens=0,
-                ttft_s=0.0,
-                decode_s=0.0,
-                total_s=0.0,
-                prefill_tok_s=0.0,
-                decode_tok_s=0.0,
-                peak_vram_mib=peak_vram_mib(self.device),
-                final_kv_slots=0,
-                kv_reduction_pct=0.0,
-                status='OOM',
-                error=str(e)[:200],
+                prompt_tokens=T, generated_tokens=0,
+                ttft_s=0.0, decode_s=0.0, total_s=0.0, prefill_tok_s=0.0, decode_tok_s=0.0,
+                peak_vram_mib=peak_vram_mib(self.device), final_kv_slots=0, kv_reduction_pct=0.0,
+                offload_dtype=self.offload_dtype, status='OOM', error=str(e)[:200],
             )

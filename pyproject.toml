@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photon-plugin"
-version = "0.1.0"
+version = "0.2.0"
 description = "Frozen-weight PHOTON hierarchical KV-cache compression and dynamic restoration plugin for Hugging Face Transformers"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,7 +23,7 @@ dev = ["pytest>=8.0"]
 photon-plugin = "photon_cli:main"
 
 [tool.setuptools]
-py-modules = ["photon_plug", "engine", "photon_cli", "calibrate_and_eval", "eval_needle_rope"]
+py-modules = ["photon_plug", "engine", "single_safetensors", "photon_cli", "calibrate_and_eval", "eval_needle_rope"]
 
 [tool.uv.sources]
 torch = [
