@@ -7,15 +7,16 @@ name = "photon-plugin"
 version = "0.1.0"
 description = "Frozen-weight PHOTON hierarchical KV-cache compression and dynamic restoration plugin for Hugging Face Transformers"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "torch>=2.2",
-    "transformers>=5.0",
+    "transformers>=5.26.0",
     "safetensors>=0.4",
 ]
 
 [project.optional-dependencies]
 quant = ["bitsandbytes>=0.43", "accelerate>=0.30"]
+qwen4 = ["tiktoken>=0.9", "xgrammar>=0.2"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]
@@ -23,3 +24,13 @@ photon-plugin = "photon_cli:main"
 
 [tool.setuptools]
 py-modules = ["photon_plug", "engine", "photon_cli", "calibrate_and_eval", "eval_needle_rope"]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
