@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv*/
+.pytest_cache/
+
+# Large model / adapter weights and run logs
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.gguf
+*.log
+needle_report_*.json

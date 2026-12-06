@@ -1,0 +1,92 @@
+# photon-plugin
+
+[English](README.md) | [日本語 (Japanese)](README.ja.md)
+
+**Frozen-weight PHOTON hierarchical KV-cache compression & dynamic restoration plugin for Hugging Face Transformers.**
+
+Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `photon-plugin` keeps pretrained model weights **100% frozen** and attaches a lightweight external FP32 adapter (`.safetensors`) plus a streaming chunked-prefill runtime (`PhotonEngine`) that cuts long-context KV cache by ~90% while keeping GPU VRAM nearly constant from 1K to 32K+ tokens.
+
+---
+
+## Key Features
+- **Zero Base-Weight Modification**: Works on any frozen HF CausalLM (4-bit NF4 or BF16), saving only a tiny FP32 adapter (`0.3%–0.6%` of base params).
+- **2-Level Hierarchical KV Compression ($4 \times 4 = 1/16$)**: Attention-weighted `Chunker` + `Context Converter` initialized to exact mean pooling, calibrated in ~20s–135s via KL distillation + recursive cosine loss.
+- **Sink-Preserving Layout**: `[Raw Sink (4) | 1/16 Compressed Middle | Raw Local Window (64)]`.
+- **Streaming Chunked Prefill + CPU-Offloaded Dynamic Restore**:
+  - Prefills long prompts in `512`-token chunks, compressing older blocks to 1/16 on the fly so GPU VRAM stays flat.
+  - Offloads raw KV blocks to CPU RAM and restores only the top-`k` relevant blocks (`<1ms` H2D copy) using **RoPE-free Centered (IDF-like) Value Routing** + neighbor boundary expansion.
+- **Automatic Hybrid Architecture Support**: Automatically detects hybrid models like **Gemma-4** (compressing only the 8 `full_attention` layers while preserving `DynamicSlidingWindowLayer` on the 40 `sliding_attention` layers).
+- **Short-Prompt Bitwise Bypass**: Short prompts (`< sink + window + block + query_tail`) bypass compression for exact bitwise parity with the base model.
+
+---
+
+## Real Benchmarks (RTX 3090 24 GB, 4-bit NF4, `max_new=64`)
+
+### 1. Pure Transformer: `Qwen/Qwen2.5-1.5B-Instruct` (28 full-attention layers, adapter 33.3 MB FP32)
+| Context | Baseline TTFT | PHOTON TTFT | Baseline Decode | PHOTON Decode | Baseline VRAM | PHOTON VRAM | KV Reduction | Needle (depth 25%) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **1K** (`1,001`) | `0.123s` | `0.774s` | `26.8 tok/s` | `25.8 tok/s` | `1,482 MiB` | **`1,305 MiB`** | `-76.1%` | — |
+| **4K** (`4,108`) | `0.883s` | `2.736s` | `29.2 tok/s` | `26.2 tok/s` | `3,212 MiB` | **`1,313 MiB`** | `-89.2%` | **PASS** (`MAPLE-SEVEN`) |
+| **16K** (`16,561`) | `251.75s` | **`11.32s` (22.2×)** | `21.4 tok/s` | **`25.9 tok/s` (1.21×)** | `31,515 MiB` | **`1,337 MiB`** (`-30.2 GB`) | `-92.6%` | **PASS** (`COBALT-492`) |
+| **32K** (`33,174`) | **OOM** | **`22.71s`** | **OOM** | **`24.9 tok/s`** | **OOM** | **`1,384 MiB`** | `-93.2%` | **PASS** (`AMBER-KITE`) |
+
+### 2. Hybrid Transformer: `unsloth/gemma-4-12b-it` (8 full + 40 sliding layers, adapter 151.3 MB FP32)
+| Context | Baseline TTFT | PHOTON TTFT | Baseline Decode | PHOTON Decode | Baseline VRAM | PHOTON VRAM | KV Reduction | Needle (depth 25%) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **1K** (`992`) | `0.633s` | `1.039s` | `9.9 tok/s` | `10.7 tok/s` | `8,804 MiB` | **`8,473 MiB`** | `-76.8%` | — |
+| **4K** (`4,176`) | `2.705s` | `3.313s` | `11.2 tok/s` | `11.0 tok/s` | `13,056 MiB` | **`8,492 MiB`** (`-4.5 GB`) | `-89.5%` | **PASS** (`MAPLE-SEVEN`) |
+| **16K** (`16,997`) | `22.65s` | **`12.89s` (1.76×)** | `9.7 tok/s` | **`11.1 tok/s` (1.14×)** | `30,177 MiB` | **`8,546 MiB`** (`-21.1 GB`) | `-92.7%` | **PASS** (`COBALT-492`) |
+| **32K** (`33,991`) | *(skipped >24GB)* | **`26.02s`** | — | **`11.1 tok/s`** | *(>30 GB)* | **`8,601 MiB`** | `-93.2%` | miss (`EMERGENCY-TOKEN-01`) |
+
+### Honest Limitations
+- **Short prompts (1K–4K)**: Chunked prefill + routing adds overhead (`0.6–1.0s`), so TTFT is slower than baseline at ≤4K. The real crossover on a 24 GB GPU is around **8K–16K+**, where baseline spills into shared RAM or OOMs while `photon-plugin` keeps VRAM flat (`+79 MB` to `+128 MB` from 1K to 32K).
+- **32K Gemma-4 Needle**: Passed 4K and 16K cleanly; missed 32K with `restore_blocks=6` (increasing `restore_blocks` or refining layer weights for routing is a next step).
+- **Global Summarization vs. Retrieval**: Sparse block restoration excels at retrieval/Needle/RAG; full-document summarization benefits from more `restore_blocks` or deeper calibration (see `ROADMAP.md`).
+
+---
+
+## Quick Start
+
+### Python API
+```python
+from engine import PhotonEngine
+
+engine = PhotonEngine.from_pretrained(
+    model_id="unsloth/gemma-4-12b-it",
+    adapter_path="photon_plug_gemma4_12b.safetensors",
+    load_4bit=True,
+    chunk_size=512,
+    restore_blocks=6,
+)
+ids = engine.tok(engine.format_chat("Your long prompt..."), return_tensors="pt", add_special_tokens=False)["input_ids"]
+text, stats = engine.generate_photon(ids, max_new_tokens=128, use_restore=True)
+print(text, stats)
+```
+
+### CLI
+```bash
+# Calibrate an external FP32 adapter on a frozen model
+python eval_needle_rope.py --model unsloth/gemma-4-12b-it --load-4bit --steps 100 --lr 2e-4 --tag gemma4_12b
+
+# Run apples-to-apples 1K-32K benchmark
+python photon_cli.py benchmark \
+  --model unsloth/gemma-4-12b-it \
+  --adapter photon_plug_gemma4_12b.safetensors \
+  --lengths 1024,4096,16384,32768 \
+  --baseline-max-len 16384 \
+  --out bench_gemma4_12b.json
+
+# Generate with saved adapter
+python photon_cli.py generate \
+  --model unsloth/gemma-4-12b-it \
+  --adapter photon_plug_gemma4_12b.safetensors \
+  --prompt "Summarize the key ideas of PHOTON."
+```
+
+### Tests
+```bash
+python test_photon_plug.py
+python test_engine.py
+```
+
+See [ROADMAP.md](ROADMAP.md) for the 128K–1M scaling plan (INT8/recompute CPU offload, $L=3$ 1/64 hierarchy, and workload-aware tuning).

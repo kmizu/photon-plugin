@@ -1,0 +1,73 @@
+{
+  "args": {
+    "model": "distilbert/distilgpt2",
+    "seq_len": 512,
+    "prefix_len": 384,
+    "keep_tail": 32,
+    "keep_sink": 4,
+    "c1": 4,
+    "c2": 4,
+    "r_expand": 1,
+    "steps": 200,
+    "lr": 0.003,
+    "alpha_rec": 0.3,
+    "device": "cuda"
+  },
+  "n_base_params": 81912576,
+  "n_plug_params": 448536,
+  "adapter_bytes": 1809216,
+  "kv_stats": {
+    "orig_tokens": 384,
+    "sink_tokens": 4,
+    "compressed_prefix_tokens": 336,
+    "compressed_slots": 21,
+    "raw_tail_tokens": 44,
+    "total_kv_slots": 69,
+    "active_layers": 6
+  },
+  "before": {
+    "full_kv": {
+      "ppl": 61.765,
+      "kl_to_full": 0.0,
+      "top1_agree": 1.0
+    },
+    "window_only": {
+      "ppl": 827.849,
+      "kl_to_full": 2.3448,
+      "top1_agree": 0.207
+    },
+    "sink4_window": {
+      "ppl": 99.806,
+      "kl_to_full": 0.4994,
+      "top1_agree": 0.5607
+    },
+    "photon": {
+      "ppl": 80.445,
+      "kl_to_full": 0.3445,
+      "top1_agree": 0.622
+    }
+  },
+  "after": {
+    "full_kv": {
+      "ppl": 61.765,
+      "kl_to_full": 0.0,
+      "top1_agree": 1.0
+    },
+    "window_only": {
+      "ppl": 827.849,
+      "kl_to_full": 2.3448,
+      "top1_agree": 0.207
+    },
+    "sink4_window": {
+      "ppl": 99.806,
+      "kl_to_full": 0.4994,
+      "top1_agree": 0.5607
+    },
+    "photon": {
+      "ppl": 64.947,
+      "kl_to_full": 0.0683,
+      "top1_agree": 0.8327
+    }
+  },
+  "train_sec": 22.45
+}
