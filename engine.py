@@ -288,7 +288,8 @@ class PhotonEngine:
         else:
             self.compile_decode = bool(compile_decode) and self.use_static_cache
         self._compile_failed = False
-        self._static_cache_pool: dict[int, tuple[StaticCache, Any]] = {}
+        # bucket -> (StaticCache, compiled_step_fn, buf_tok, buf_pos, buf_cpos)
+        self._static_cache_pool: dict[int, tuple[StaticCache, Any, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
         # Detect whether model.forward supports `logits_to_keep` / `cache_position`
         sig = inspect.signature(self.model.forward)
@@ -330,14 +331,14 @@ class PhotonEngine:
 
     def _promote_to_static_cache(
         self, dyn_cache: DynamicCache, max_new_tokens: int
-    ) -> tuple[StaticCache | None, Any, int]:
-        """Promote prepared DynamicCache into a bucketed reusable StaticCache + per-bucket compiled step."""
+    ) -> tuple[StaticCache | None, Any, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, int]:
+        """Promote prepared DynamicCache into a bucketed reusable StaticCache + fixed-pointer GPU input buffers."""
         cur_kv_len = dyn_cache.layers[self.first_active].keys.shape[2]
         if not self.use_static_cache or not self._has_cache_position:
-            return None, None, cur_kv_len
+            return None, None, None, None, None, cur_kv_len
         layer_lens = {lay.keys.shape[2] for lay in dyn_cache.layers if lay.keys is not None}
         if len(layer_lens) > 1:
-            return None, None, cur_kv_len
+            return None, None, None, None, None, cur_kv_len
         try:
             needed = cur_kv_len + max_new_tokens + 4
             bucket = 2048
@@ -345,21 +346,23 @@ class PhotonEngine:
                 bucket *= 2
             entry = self._static_cache_pool.get(bucket)
             if entry is None:
-                # Keep pool bounded to 1 active bucket and reset dynamo graphs on bucket change
                 if self._static_cache_pool:
                     self._static_cache_pool.clear()
                     torch._dynamo.reset()
                 sc = StaticCache(config=self.model.config, max_cache_len=bucket)
                 step_fn = self._make_compiled_step_fn()
-                self._static_cache_pool[bucket] = (sc, step_fn)
+                buf_tok = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+                buf_pos = torch.zeros((1, 1), dtype=torch.long, device=self.device)
+                buf_cpos = torch.zeros((1,), dtype=torch.long, device=self.device)
+                self._static_cache_pool[bucket] = (sc, step_fn, buf_tok, buf_pos, buf_cpos)
             else:
-                sc, step_fn = entry
+                sc, step_fn, buf_tok, buf_pos, buf_cpos = entry
             cp = torch.arange(cur_kv_len, device=self.device, dtype=torch.long)
             for i, lay in enumerate(dyn_cache.layers):
                 sc.update(lay.keys, lay.values, i, {'cache_position': cp})
-            return sc, step_fn, cur_kv_len
+            return sc, step_fn, buf_tok, buf_pos, buf_cpos, cur_kv_len
         except Exception:
-            return None, None, cur_kv_len
+            return None, None, None, None, None, cur_kv_len
 
     def _make_compiled_step_fn(self):
         if not self.compile_decode or self._compile_failed:
@@ -403,33 +406,34 @@ class PhotonEngine:
 
         # Promote to StaticCache for fast fixed-shape decode (skip mid-decode streaming flush for <=1024 new tokens)
         can_static = self.use_static_cache and (max_new_tokens <= 1024 or not allow_stream_compress)
-        static_cache, step_fn, cur_kv_len = (
+        static_cache, step_fn, buf_tok, buf_pos, buf_cpos, cur_kv_len = (
             self._promote_to_static_cache(cache, max_new_tokens)
             if can_static
-            else (None, None, cache.layers[self.first_active].keys.shape[2])
+            else (None, None, None, None, None, cache.layers[self.first_active].keys.shape[2])
         )
         used_static = static_cache is not None
         used_compiled = False
 
         if used_static:
-            pos_t = torch.tensor([[cur_pos]], dtype=torch.long, device=self.device)
-            cpos_t = torch.tensor([cur_kv_len], dtype=torch.long, device=self.device)
+            buf_tok.copy_(next_tok)
+            buf_pos.fill_(cur_pos)
+            buf_cpos.fill_(cur_kv_len)
             for _ in range(max_new_tokens - 1):
-                if eos_id is not None and next_tok.item() == eos_id:
+                if eos_id is not None and buf_tok.item() == eos_id:
                     break
                 if step_fn is not None and not self._compile_failed:
                     try:
                         torch.compiler.cudagraph_mark_step_begin()
-                        logits = step_fn(next_tok, static_cache, pos_t, cpos_t)
+                        logits = step_fn(buf_tok, static_cache, buf_pos, buf_cpos)
                         used_compiled = True
                     except Exception:
                         self._compile_failed = True
                         step_fn = None
                         kwargs = {
-                            'input_ids': next_tok,
+                            'input_ids': buf_tok,
                             'past_key_values': static_cache,
-                            'position_ids': pos_t,
-                            'cache_position': cpos_t,
+                            'position_ids': buf_pos,
+                            'cache_position': buf_cpos,
                             'use_cache': True,
                         }
                         if self._has_logits_to_keep:
@@ -437,19 +441,19 @@ class PhotonEngine:
                         logits = self.model(**kwargs).logits[:, -1:, :]
                 else:
                     kwargs = {
-                        'input_ids': next_tok,
+                        'input_ids': buf_tok,
                         'past_key_values': static_cache,
-                        'position_ids': pos_t,
-                        'cache_position': cpos_t,
+                        'position_ids': buf_pos,
+                        'cache_position': buf_cpos,
                         'use_cache': True,
                     }
                     if self._has_logits_to_keep:
                         kwargs['logits_to_keep'] = 1
                     logits = self.model(**kwargs).logits[:, -1:, :]
-                next_tok = logits.argmax(dim=-1)
-                generated.append(next_tok)
-                pos_t.add_(1)
-                cpos_t.add_(1)
+                buf_tok.copy_(logits.argmax(dim=-1))
+                generated.append(buf_tok.clone())
+                buf_pos.add_(1)
+                buf_cpos.add_(1)
                 cur_kv_len += 1
             # Do NOT del static_cache because it is pooled & reused for zero-recompile CUDA Graphs!
             return generated, cur_kv_len, True, used_compiled
@@ -1381,6 +1385,8 @@ class PhotonSession:
             fixed_prefix_slots=None,
             allow_stream_compress=False,
         )
+        gpu_sync(eng.device)
+        t_dec_end = time.perf_counter()
         del work_cache, q_out
 
         gen_ids = torch.cat(generated, dim=1)
@@ -1423,7 +1429,7 @@ class PhotonSession:
         n_l2 = len(self.slot_meta) - n_l3
         n_total_blocks = self.slot_meta[-1][1] if self.slot_meta else 0
         ttft = t_first - t_start
-        dec_s = max(1e-6, t_end - t_first)
+        dec_s = max(1e-6, t_dec_end - t_first)
         n_gen = len(generated)
 
         stats = GenerationStats(

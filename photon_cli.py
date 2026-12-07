@@ -13,7 +13,10 @@ import json
 import math
 import random
 import time
+import warnings
 from pathlib import Path
+
+warnings.filterwarnings('ignore', message='.*past_key_values.*deprecated.*', category=FutureWarning)
 
 import torch
 import torch.nn.functional as F
