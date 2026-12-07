@@ -137,7 +137,8 @@ class HierarchicalStreamCompressor(nn.Module):
 
     def encode_hierarchy(self, x: torch.Tensor) -> list[torch.Tensor]:
         """Return list of latent streams [level_1, level_2, ..., level_L]."""
-        cur = x.float()
+        work_dtype = self.scorers[0].weight.dtype
+        cur = x.to(work_dtype)
         levels = []
         for c, scorer, proj in zip(self.chunk_sizes, self.scorers, self.projs):
             cur = self._chunk_step(cur, c, scorer, proj)
@@ -158,12 +159,15 @@ class HierarchicalStreamCompressor(nn.Module):
         levels = self.encode_hierarchy(x)
         out = self.convert(levels[-1])
 
-        B, H, T, D = x.shape
-        block = math.prod(self.chunk_sizes)
-        M_top = T // block
-        orig_mean = x.float().view(B, H, M_top, block, D).mean(dim=-2)
-        rec_mean = out.view(B, H, M_top, self.r_expand, D).mean(dim=-2)
-        rec_loss = (1.0 - F.cosine_similarity(rec_mean, orig_mean, dim=-1)).mean()
+        if self.training or torch.is_grad_enabled():
+            B, H, T, D = x.shape
+            block = math.prod(self.chunk_sizes)
+            M_top = T // block
+            orig_mean = x.float().view(B, H, M_top, block, D).mean(dim=-2)
+            rec_mean = out.float().view(B, H, M_top, self.r_expand, D).mean(dim=-2)
+            rec_loss = (1.0 - F.cosine_similarity(rec_mean, orig_mean, dim=-1)).mean()
+        else:
+            rec_loss = out.new_zeros(())
 
         return out.to(orig_dtype), rec_loss
 

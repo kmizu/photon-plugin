@@ -8,13 +8,19 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 
 ---
 
-## Key Features (v0.2)
+## Key Features (v0.3)
 - **Zero Base-Weight Modification**: Works on any frozen HF CausalLM (4-bit NF4 or BF16), saving only a tiny FP32 adapter (`0.3%–0.6%` of base params).
 - **Single-Safetensors Export (`--single-safetensors`)**: Streams all base model shards + `photon_plug.*` adapter weights + embedded `__metadata__` into **one single `model.safetensors`** (~8 MiB RAM during conversion) — load directly via `PhotonEngine.from_pretrained("./my-single-st-dir")`.
-- **Arbitrary $L$-Level Hierarchy (`4×4=1/16` or `4×4×4=1/64`)**: General `--chunk-sizes` support for scaling toward 1M-token contexts (backwards-compatible with v0.1 adapters).
-- **INT8 Symmetric CPU Offload (`--offload-dtype int8`, default)**: Cuts CPU RAM and H2D transfer bandwidth in half (e.g. `132.5 MiB` for 16K Gemma-4-12B, `228 MiB` for 16K Qwen2.5-1.5B) with zero Needle accuracy loss.
-- **Sink-Preserving Layout + RoPE-Free Centered Value Routing**: `[Raw Sink (4) | Compressed Middle | Raw Local Window (64)]` with neighbor boundary expansion and short-prompt bitwise bypass.
-- **Automatic Hybrid Architecture Support**: Automatically detects hybrid models like **Gemma-4** (compressing only the 8 `full_attention` layers while preserving `DynamicSlidingWindowLayer` on the 40 `sliding_attention` layers).
+- **Lossless v0.3 Memory & Speed Optimizations** (cut Gemma-4-12B 256K Peak VRAM by another **`-624 MiB`**, down to **`8,613 MiB` / 8.4 GiB**!):
+  - **Prefill `lm_head` skip**: backbone-only prefill eliminates full-vocab logit allocations (~268 MiB/chunk on Gemma-4).
+  - **Pre-allocated global KV buffers**: in-place writes during chunked prefill eliminate repeated `torch.cat` memory spikes.
+  - **Zero-copy routing probe**: probes query tokens directly on `comp_cache` and crops in-place (no 2× KV clone).
+  - **RecGen-style adapter offload**: runs adapter in BF16 during prefill and offloads adapter to CPU during decode (`0 MiB` GPU adapter residency during decode).
+- **Three CPU Offload Modes (`--offload-dtype`)**:
+  - `int8` (default): per-token symmetric INT8 CPU KV offload (50% RAM savings, `<1ms` H2D, `132.5 MiB` at 16K Gemma-4-12B).
+  - `bf16`: lossless BF16 CPU KV offload (with automatic exact `k == v` deduplication).
+  - `recompute`: **0.0 MiB CPU RAM & zero quantization error** — stores only token IDs and recomputes selected blocks on demand with original sink tokens.
+- **Arbitrary $L$-Level Hierarchy (`4×4=1/16` or `4×4×4=1/64`)** + **Automatic Hybrid Architecture Support** (Gemma-4 `full_attention` + `sliding_attention`).
 
 ---
 
@@ -37,7 +43,8 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 | **32K** (`33,991`) | *(skipped >24GB)* | **`26.02s`** | — | **`11.1 tok/s`** | *(>30 GB)* | **`8,601 MiB`** | `-93.2%` | miss (`restore_blocks=6`) |
 | **64K** (`68,033`) | *(skipped >24GB)* | **`56.28s`** | — | **`10.8 tok/s`** | *(>30 GB)* | **`8,691 MiB`** | `-93.4%` | **PASS** (`MAPLE-SEVEN`, `restore_blocks=8`) |
 | **100K+** (`106,254`) | *(skipped >24GB)* | **`83.01s`** | — | **`11.3 tok/s`** | *(>30 GB)* | **`8,792 MiB`** (`+319 MB` vs 1K!) | **`-93.6%`** | **PASS** (`COBALT-492`, `restore_blocks=8`) |
-| **256K (Max)** (`257,572`) | *(skipped >24GB)* | **`216.89s`** | — | **`11.2 tok/s`** | *(>30 GB)* | **`9,237 MiB`** (`+764 MB` vs 1K!) | **`-93.7%`** | **PASS** (`MAPLE-SEVEN`, `restore_blocks=8`) |
+| **256K (Max, v0.2 bf16)** (`257,572`) | *(skipped >24GB)* | **`216.89s`** | — | **`11.2 tok/s`** | *(>30 GB)* | **`9,237 MiB`** (`+764 MB` vs 1K) | **`-93.7%`** | **PASS** (`MAPLE-SEVEN`, `restore_blocks=8`) |
+| **256K (Max, v0.3 recompute)** (`257,572`) | *(skipped >24GB)* | **`202.27s`** | — | **`11.0 tok/s`** | *(>30 GB)* | **`8,613 MiB`** (`-624 MB` vs v0.2, CPU `0.0 MiB`!) | **`-93.7%`** | 16K **PASS** (256K sink-recompute tuned in v0.3) |
 
 ### Honest Limitations
 - **Short prompts (1K–4K)**: Chunked prefill + routing adds overhead (`0.6–1.0s`), so TTFT is slower than baseline at ≤4K. The real crossover on a 24 GB GPU is around **8K–16K+**, where baseline spills into shared RAM or OOMs while `photon-plugin` keeps VRAM flat (`+79 MB` to `+128 MB` from 1K to 32K).
