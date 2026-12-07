@@ -64,6 +64,7 @@ class PhotonPlugConfig:
     local_window: int = 64
     keep_sink: int = 4
     target_layers: tuple[int, ...] | None = None  # None = all layers
+    rank: int = 0  # 0 = full-rank legacy; >0 = LoRA-style low-rank bottleneck (e.g. 32 or 64)
 
     def __post_init__(self):
         if self.chunk_sizes is None:
@@ -95,18 +96,38 @@ class HierarchicalStreamCompressor(nn.Module):
     so step-0 behavior is already stable and non-destructive.
     """
 
-    def __init__(self, head_dim: int, chunk_sizes: tuple[int, ...] = (4, 4), r_expand: int = 1):
+    def __init__(
+        self,
+        head_dim: int,
+        chunk_sizes: tuple[int, ...] = (4, 4),
+        r_expand: int = 1,
+        rank: int = 0,
+    ):
         super().__init__()
         self.head_dim = head_dim
         self.chunk_sizes = tuple(int(c) for c in chunk_sizes)
         self.r_expand = r_expand
+        self.rank = int(rank)
 
         self.scorers = nn.ModuleList([nn.Linear(head_dim, 1) for _ in self.chunk_sizes])
-        self.projs = nn.ModuleList([nn.Linear(c * head_dim, head_dim) for c in self.chunk_sizes])
+        if self.rank > 0:
+            self.projs = nn.ModuleList([
+                nn.Sequential(
+                    nn.Linear(c * head_dim, self.rank, bias=False),
+                    nn.Linear(self.rank, head_dim, bias=True),
+                )
+                for c in self.chunk_sizes
+            ])
+            self.conv_proj = nn.Sequential(
+                nn.Linear(head_dim, self.rank, bias=False),
+                nn.Linear(self.rank, r_expand * head_dim, bias=True),
+            )
+        else:
+            self.projs = nn.ModuleList([nn.Linear(c * head_dim, head_dim) for c in self.chunk_sizes])
+            self.conv_proj = nn.Linear(head_dim, r_expand * head_dim)
 
         # Context Converter: 1 -> R
         self.conv_norm = nn.LayerNorm(head_dim)
-        self.conv_proj = nn.Linear(head_dim, r_expand * head_dim)
         self.out_scale = nn.Parameter(torch.ones(1, 1, 1, head_dim))
 
         self._init_identity_like()
@@ -115,10 +136,35 @@ class HierarchicalStreamCompressor(nn.Module):
         for s, p in zip(self.scorers, self.projs):
             nn.init.zeros_(s.weight)
             nn.init.zeros_(s.bias)
-            nn.init.zeros_(p.weight)
-            nn.init.zeros_(p.bias)
-        nn.init.zeros_(self.conv_proj.weight)
-        nn.init.zeros_(self.conv_proj.bias)
+            if isinstance(p, nn.Sequential):
+                nn.init.kaiming_uniform_(p[0].weight, a=math.sqrt(5))
+                nn.init.zeros_(p[1].weight)
+                nn.init.zeros_(p[1].bias)
+            else:
+                nn.init.zeros_(p.weight)
+                nn.init.zeros_(p.bias)
+        if isinstance(self.conv_proj, nn.Sequential):
+            nn.init.kaiming_uniform_(self.conv_proj[0].weight, a=math.sqrt(5))
+            nn.init.zeros_(self.conv_proj[1].weight)
+            nn.init.zeros_(self.conv_proj[1].bias)
+        else:
+            nn.init.zeros_(self.conv_proj.weight)
+            nn.init.zeros_(self.conv_proj.bias)
+
+    def fold_coarse(self, x_coarse: torch.Tensor, factor: int = 4) -> torch.Tensor:
+        """Fold `factor` consecutive coarse slots [B, H, M, D] -> [B, H, M//factor, D] for Pyramid L3."""
+        B, H, M, D = x_coarse.shape
+        n_super = M // factor
+        if n_super == 0:
+            return x_coarse[:, :, :0, :]
+        x_use = x_coarse[:, :, :n_super * factor, :]
+        # If the adapter was trained with a 3rd hierarchy level of matching size, use it; else mean-pool
+        if len(self.chunk_sizes) >= 3 and self.chunk_sizes[2] == factor:
+            orig_dtype = x_use.dtype
+            work_dtype = self.scorers[2].weight.dtype
+            out = self._chunk_step(x_use.to(work_dtype), factor, self.scorers[2], self.projs[2])
+            return out.to(orig_dtype)
+        return x_use.view(B, H, n_super, factor, D).mean(dim=-2)
 
     def _chunk_step(
         self,
@@ -177,8 +223,8 @@ class LayerPhotonAdapter(nn.Module):
 
     def __init__(self, cfg: PhotonPlugConfig):
         super().__init__()
-        self.k_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.chunk_sizes, cfg.r_expand)
-        self.v_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.chunk_sizes, cfg.r_expand)
+        self.k_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.chunk_sizes, cfg.r_expand, rank=cfg.rank)
+        self.v_comp = HierarchicalStreamCompressor(cfg.head_dim, cfg.chunk_sizes, cfg.r_expand, rank=cfg.rank)
 
     def forward(
         self, k: torch.Tensor, v: torch.Tensor
@@ -186,6 +232,12 @@ class LayerPhotonAdapter(nn.Module):
         k_c, k_rec = self.k_comp(k)
         v_c, v_rec = self.v_comp(v)
         return k_c, v_c, 0.5 * (k_rec + v_rec)
+
+    def fold_l2_to_l3(
+        self, k_l2: torch.Tensor, v_l2: torch.Tensor, factor: int = 4
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fold `factor` consecutive L2 compressed slots into 1 L3 super-slot."""
+        return self.k_comp.fold_coarse(k_l2, factor=factor), self.v_comp.fold_coarse(v_l2, factor=factor)
 
 
 def _upgrade_legacy_state_dict(sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -223,6 +275,7 @@ class PhotonPlug(nn.Module):
         r_expand: int = 1,
         local_window: int = 64,
         keep_sink: int = 4,
+        rank: int = 0,
     ) -> 'PhotonPlug':
         tcfg = getattr(model_config, 'text_config', model_config)
         n_layers = getattr(tcfg, 'num_hidden_layers', None) or getattr(tcfg, 'n_layer')
@@ -254,6 +307,7 @@ class PhotonPlug(nn.Module):
             local_window=local_window,
             keep_sink=keep_sink,
             target_layers=target_layers,
+            rank=rank,
         )
         return cls(cfg)
 
@@ -338,10 +392,11 @@ class PhotonPlug(nn.Module):
         }
         return new_cache, mean_rec, stats
 
-    def save_adapter(self, path: str | Path):
+    def save_adapter(self, path: str | Path, save_dtype: str = 'bf16'):
+        """Save adapter weights as safetensors (`bf16` native by default, or `fp32`)."""
         path = Path(path)
         meta = {
-            'format_version': '2',
+            'format_version': '3',
             'n_layers': str(self.cfg.n_layers),
             'n_kv_heads': str(self.cfg.n_kv_heads),
             'head_dim': str(self.cfg.head_dim),
@@ -352,8 +407,11 @@ class PhotonPlug(nn.Module):
             'local_window': str(self.cfg.local_window),
             'keep_sink': str(self.cfg.keep_sink),
             'target_layers': '' if self.cfg.target_layers is None else ','.join(map(str, self.cfg.target_layers)),
+            'rank': str(self.cfg.rank),
+            'save_dtype': save_dtype,
         }
-        save_file({k: v.detach().cpu().float() for k, v in self.state_dict().items()}, str(path), metadata=meta)
+        out_dtype = torch.bfloat16 if save_dtype == 'bf16' else torch.float32
+        save_file({k: v.detach().cpu().to(out_dtype) for k, v in self.state_dict().items()}, str(path), metadata=meta)
 
     @classmethod
     def load_adapter(cls, path: str | Path, device: str = 'cpu') -> 'PhotonPlug':
@@ -374,6 +432,7 @@ class PhotonPlug(nn.Module):
                     local_window=int(acfg['local_window']),
                     keep_sink=int(acfg['keep_sink']),
                     target_layers=None if tl is None else tuple(int(x) for x in tl),
+                    rank=int(acfg.get('rank', 0)),
                 )
                 mod = cls(cfg).to(device)
                 sd = _upgrade_legacy_state_dict({
@@ -399,6 +458,7 @@ class PhotonPlug(nn.Module):
                 local_window=int(meta['local_window']),
                 keep_sink=int(meta.get('keep_sink', '0')),
                 target_layers=target_layers,
+                rank=int(meta.get('rank', '0')),
             )
             mod = cls(cfg).to(device)
             sd = _upgrade_legacy_state_dict({k: f.get_tensor(k) for k in f.keys()})

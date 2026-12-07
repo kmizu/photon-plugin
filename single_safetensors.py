@@ -28,9 +28,13 @@ def _read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
     return header, 8 + header_len
 
 
-def _tensor_to_raw_bytes(t: torch.Tensor) -> tuple[str, list[int], bytes]:
-    t = t.detach().cpu().contiguous().float()
-    return 'F32', list(t.shape), t.numpy().tobytes()
+def _tensor_to_raw_bytes(t: torch.Tensor, save_dtype: str = 'bf16') -> tuple[str, list[int], bytes]:
+    t = t.detach().cpu().contiguous()
+    if save_dtype == 'bf16':
+        t_bf = t.to(torch.bfloat16)
+        return 'BF16', list(t_bf.shape), t_bf.view(torch.uint16).numpy().tobytes()
+    t_fp = t.float()
+    return 'F32', list(t_fp.shape), t_fp.numpy().tobytes()
 
 
 def export_single_safetensors(
@@ -138,6 +142,7 @@ def export_single_safetensors(
         'local_window': plug.cfg.local_window,
         'keep_sink': plug.cfg.keep_sink,
         'target_layers': None if plug.cfg.target_layers is None else list(plug.cfg.target_layers),
+        'rank': plug.cfg.rank,
     })
     merged_meta['photon_runtime_defaults'] = json.dumps({
         'chunk_size': chunk_size,

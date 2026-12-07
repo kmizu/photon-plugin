@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "photon-plugin"
-version = "0.3.0"
+version = "0.4.0"
 description = "Frozen-weight PHOTON hierarchical KV-cache compression and dynamic restoration plugin for Hugging Face Transformers"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 quant = ["bitsandbytes>=0.43", "accelerate>=0.30"]
+fast-quant = ["torchao>=0.14.0", "accelerate>=0.30"]
 qwen4 = ["tiktoken>=0.9", "xgrammar>=0.2"]
 dev = ["pytest>=8.0"]
 

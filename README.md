@@ -8,19 +8,18 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 
 ---
 
-## Key Features (v0.3)
-- **Zero Base-Weight Modification**: Works on any frozen HF CausalLM (4-bit NF4 or BF16), saving only a tiny FP32 adapter (`0.3%–0.6%` of base params).
-- **Single-Safetensors Export (`--single-safetensors`)**: Streams all base model shards + `photon_plug.*` adapter weights + embedded `__metadata__` into **one single `model.safetensors`** (~8 MiB RAM during conversion) — load directly via `PhotonEngine.from_pretrained("./my-single-st-dir")`.
-- **Lossless v0.3 Memory & Speed Optimizations** (cut Gemma-4-12B 256K Peak VRAM by another **`-624 MiB`**, down to **`8,613 MiB` / 8.4 GiB**!):
-  - **Prefill `lm_head` skip**: backbone-only prefill eliminates full-vocab logit allocations (~268 MiB/chunk on Gemma-4).
-  - **Pre-allocated global KV buffers**: in-place writes during chunked prefill eliminate repeated `torch.cat` memory spikes.
-  - **Zero-copy routing probe**: probes query tokens directly on `comp_cache` and crops in-place (no 2× KV clone).
-  - **RecGen-style adapter offload**: runs adapter in BF16 during prefill and offloads adapter to CPU during decode (`0 MiB` GPU adapter residency during decode).
-- **Three CPU Offload Modes (`--offload-dtype`)**:
-  - `int8` (default): per-token symmetric INT8 CPU KV offload (50% RAM savings, `<1ms` H2D, `132.5 MiB` at 16K Gemma-4-12B).
-  - `bf16`: lossless BF16 CPU KV offload (with automatic exact `k == v` deduplication).
-  - `recompute`: **0.0 MiB CPU RAM & zero quantization error** — stores only token IDs and recomputes selected blocks on demand with original sink tokens.
-- **Arbitrary $L$-Level Hierarchy (`4×4=1/16` or `4×4×4=1/64`)** + **Automatic Hybrid Architecture Support** (Gemma-4 `full_attention` + `sliding_attention`).
+## Key Features (v0.4)
+- **Distance-Based Pyramid Compression (L=2 / L=3 Hybrid) + L2-Resolution Routing**:
+  - Keeps recent tokens raw → mid-range at `1/16` (L=2) → far history folded to `1/64` (L=3) while preserving an exact L2 Value Routing Index (zero 4× dilution).
+  - Cuts Qwen2.5-1.5B 16K TTFT **`11.32s → 3.98s` (2.84× faster)** with **`-96.8%` KV** and pushes Gemma-4-12B 272K KV reduction to **`-98.3%`** (`~4,500` slots out of `272,277` tokens!).
+- **Decode-Only `StaticCache` + `torch.compile` (`inductor` / `cudagraphs`) + Fast Quant Backends (`--quant-backend`)**:
+  - Supports `bnb4`, **`torchao-int4`** (`tinygemm`, works on Windows & Linux without Triton), `torchao-int8`, and `none` (BF16).
+  - On RTX 3090 (Windows, zero Triton), `torchao-int4` + `StaticCache` + `cudagraphs` reaches **`57.61 tok/s`** steady-state decode on Qwen2.5-1.5B (**3.65× faster** than `bnb4` `15.77 tok/s`!).
+- **Low-Rank Bottleneck Adapters (`--rank 32`) + Native BF16 Save**:
+  - Shrinks Gemma-4-12B adapter from **`151.3 MB` (full FP32) → `12.7 MB` (`rank=64` BF16, 11.9×) / `6.45 MB` (`rank=32` BF16, 23.5×)** with zero-init identity step-0 behavior.
+- **Multi-Turn Session Cache (`PhotonSession` & `photon-plugin chat`)**:
+  - Keeps `base_cache` purely compressed across turns; dynamically purges the previous turn's restored blocks and re-routes to the new turn's relevant past context, then incrementally folds new turns into the L2/L3 pyramid.
+- **Single-Safetensors Export (`--single-safetensors`)** + **Lossless v0.3 Optimizations** (`lm_head` skip, pre-allocated KV buffers, zero-copy probe, RecGen adapter CPU offload, and 0-RAM `--offload-dtype recompute`).
 
 ---
 
@@ -32,6 +31,7 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 | **1K** (`1,001`) | `0.123s` | `0.774s` | `26.8 tok/s` | `25.8 tok/s` | `1,482 MiB` | **`1,305 MiB`** | `-76.1%` | — |
 | **4K** (`4,108`) | `0.883s` | `2.736s` | `29.2 tok/s` | `26.2 tok/s` | `3,212 MiB` | **`1,313 MiB`** | `-89.2%` | **PASS** (`MAPLE-SEVEN`) |
 | **16K** (`16,561`) | `251.75s` | **`11.32s` (22.2×)** | `21.4 tok/s` | **`25.9 tok/s` (1.21×)** | `31,515 MiB` | **`1,337 MiB`** (`-30.2 GB`) | `-92.6%` | **PASS** (`COBALT-492`) |
+| **16K (v0.4 Pyramid + recompute)** (`16,561`) | `251.75s` | **`3.98s` (63.3×)** | `21.4 tok/s` | **`24.4 tok/s`** (`57.6 tok/s` w/ `torchao-int4`+CG) | `31,515 MiB` | **`1,227 MiB`** (CPU `0.0 MiB`) | **`-96.8%`** | Multi-turn **PASS** |
 | **32K** (`33,174`) | **OOM** | **`22.71s`** | **OOM** | **`24.9 tok/s`** | **OOM** | **`1,384 MiB`** | `-93.2%` | **PASS** (`AMBER-KITE`) |
 
 ### 2. Hybrid Transformer: `unsloth/gemma-4-12b-it` (8 full + 40 sliding layers, adapter 151.3 MB FP32)
@@ -45,6 +45,7 @@ Inspired by [PHOTON (`arXiv:2512.20687v2`)](https://arxiv.org/abs/2512.20687), `
 | **100K+** (`106,254`) | *(skipped >24GB)* | **`83.01s`** | — | **`11.3 tok/s`** | *(>30 GB)* | **`8,792 MiB`** (`+319 MB` vs 1K!) | **`-93.6%`** | **PASS** (`COBALT-492`, `restore_blocks=8`) |
 | **256K (Max, v0.2 bf16)** (`257,572`) | *(skipped >24GB)* | **`216.89s`** | — | **`11.2 tok/s`** | *(>30 GB)* | **`9,237 MiB`** (`+764 MB` vs 1K) | **`-93.7%`** | **PASS** (`MAPLE-SEVEN`, `restore_blocks=8`) |
 | **256K (Max, v0.3 recompute)** (`257,572`) | *(skipped >24GB)* | **`202.27s`** | — | **`11.0 tok/s`** | *(>30 GB)* | **`8,613 MiB`** (`-624 MB` vs v0.2, CPU `0.0 MiB`!) | **`-93.7%`** | 16K **PASS** (256K sink-recompute tuned in v0.3) |
+| **272K (v0.4 Pyramid L2/L3 + recompute)** (`272,277`) | *(skipped >24GB)* | **`204.63s`** (`1,331 tok/s`) | — | **`7.3 tok/s`** | *(>30 GB)* | **`8,705 MiB`** (CPU `0.0 MiB`!) | **`-98.3%`** | 16K **PASS** (`-96.0%` KV) |
 
 ### Honest Limitations
 - **Short prompts (1K–4K)**: Chunked prefill + routing adds overhead (`0.6–1.0s`), so TTFT is slower than baseline at ≤4K. The real crossover on a 24 GB GPU is around **8K–16K+**, where baseline spills into shared RAM or OOMs while `photon-plugin` keeps VRAM flat (`+79 MB` to `+128 MB` from 1K to 32K).
@@ -62,7 +63,7 @@ git clone https://github.com/kmizu/photon-plugin.git
 cd photon-plugin
 
 # Create venv and install dependencies (PyTorch cu128 is auto-resolved on Windows/Linux)
-uv sync --extra quant
+uv sync --extra quant --extra fast-quant
 ```
 
 Or install directly from GitHub as a `uv` tool:
@@ -88,10 +89,15 @@ uv run photon-plugin export \
   --single-safetensors \
   --offload-dtype int8
 
-# 3. Generate directly from the single-safetensors directory (no extra adapter flag needed!)
+# 3. Generate or start an interactive multi-turn session directly from the exported directory!
 uv run photon-plugin generate \
   --model ./gemma4-12b-photon-single \
   --prompt "Summarize the key ideas of PHOTON."
+
+uv run photon-plugin chat \
+  --model ./gemma4-12b-photon-single \
+  --quant-backend torchao-int4 \
+  --offload-dtype recompute
 
 # 4. Run 1K-256K benchmark (with INT8 CPU offload)
 uv run photon-plugin benchmark \

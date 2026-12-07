@@ -68,14 +68,21 @@ def test_save_and_load_safetensors():
         for p in plug.parameters():
             p.normal_(0, 0.05)
     with tempfile.TemporaryDirectory() as td:
-        p = Path(td) / 'adapter.safetensors'
-        plug.save_adapter(p)
+        p = Path(td) / 'adapter_fp32.safetensors'
+        plug.save_adapter(p, save_dtype='fp32')
         loaded = PhotonPlug.load_adapter(p)
         assert loaded.cfg == plug.cfg
         x = torch.randn(1, 4, 32, 16)
         y1, _ = plug.adapters['1'].k_comp(x)
         y2, _ = loaded.adapters['1'].k_comp(x)
         assert torch.allclose(y1, y2, atol=1e-6)
+
+        p_bf = Path(td) / 'adapter_bf16.safetensors'
+        plug.save_adapter(p_bf, save_dtype='bf16')
+        loaded_bf = PhotonPlug.load_adapter(p_bf)
+        y3, _ = loaded_bf.adapters['1'].k_comp(x)
+        assert torch.allclose(y1, y3, atol=2e-2)
+        assert p_bf.stat().st_size < p.stat().st_size * 0.6
 
 
 def test_streaming_generate_with_distilgpt2():

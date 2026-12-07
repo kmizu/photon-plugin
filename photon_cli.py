@@ -70,10 +70,16 @@ def cmd_calibrate(args):
         r_expand=args.r_expand,
         local_window=args.keep_tail,
         keep_sink=args.keep_sink,
+        rank=args.rank,
     ).to(device)
     first_active = plug.cfg.active_layers[0]
     n_plug = sum(p.numel() for p in plug.parameters())
-    print(f'PHOTON-Plug cfg={plug.cfg} | adapter={n_plug:,} params ({n_plug*4/1e6:.2f} MB FP32)', flush=True)
+    bytes_per_param = 2 if args.save_dtype == 'bf16' else 4
+    print(
+        f'PHOTON-Plug cfg={plug.cfg} | adapter={n_plug:,} params '
+        f'({n_plug*bytes_per_param/1e6:.2f} MB {args.save_dtype.upper()})',
+        flush=True,
+    )
 
     chunks = build_chunks(tok, seq_len=args.seq_len, max_chunks=60, corpus_path=args.corpus)
     train_chunks = chunks[:-max(6, len(chunks) // 5)]
@@ -112,8 +118,8 @@ def cmd_calibrate(args):
             print(f'step {step:3d}/{args.steps} | kl={kl_loss.item():.4f} rec={rec_loss.item():.4f} ({time.time()-t0:.1f}s)', flush=True)
 
     out_path = Path(args.out)
-    plug.save_adapter(out_path)
-    print(f'Saved calibrated adapter to {out_path} ({out_path.stat().st_size:,} bytes)', flush=True)
+    plug.save_adapter(out_path, save_dtype=args.save_dtype)
+    print(f'Saved calibrated adapter to {out_path} ({out_path.stat().st_size:,} bytes, {args.save_dtype})', flush=True)
 
 
 def cmd_export(args):
@@ -146,10 +152,15 @@ def cmd_benchmark(args):
         model_id=args.model,
         adapter_path=args.adapter or None,
         load_4bit=not args.no_4bit,
+        quant_backend=args.quant_backend,
         chunk_size=args.chunk_size,
         restore_blocks=args.restore_blocks,
         query_tail=args.query_tail,
         offload_dtype=args.offload_dtype,
+        pyramid=not args.no_pyramid,
+        pyramid_mid_blocks=args.pyramid_mid_blocks,
+        use_static_cache=not args.no_static_cache,
+        compile_decode=args.compile_decode,
     )
     lengths = [int(x) for x in args.lengths.split(',')]
 
@@ -266,9 +277,14 @@ def cmd_generate(args):
         model_id=args.model,
         adapter_path=args.adapter or None,
         load_4bit=not args.no_4bit,
+        quant_backend=args.quant_backend,
         chunk_size=args.chunk_size,
         restore_blocks=args.restore_blocks,
         offload_dtype=args.offload_dtype,
+        pyramid=not args.no_pyramid,
+        pyramid_mid_blocks=args.pyramid_mid_blocks,
+        use_static_cache=not args.no_static_cache,
+        compile_decode=args.compile_decode,
     )
     prompt_text = Path(args.prompt_file).read_text(encoding='utf-8') if args.prompt_file else args.prompt
     formatted = engine.format_chat(prompt_text)
@@ -282,6 +298,44 @@ def cmd_generate(args):
     print(json.dumps(stats.to_dict(), indent=2))
 
 
+def cmd_chat(args):
+    engine = PhotonEngine.from_pretrained(
+        model_id=args.model,
+        adapter_path=args.adapter or None,
+        load_4bit=not args.no_4bit,
+        quant_backend=args.quant_backend,
+        chunk_size=args.chunk_size,
+        restore_blocks=args.restore_blocks,
+        offload_dtype=args.offload_dtype,
+        pyramid=not args.no_pyramid,
+        pyramid_mid_blocks=args.pyramid_mid_blocks,
+        use_static_cache=not args.no_static_cache,
+        compile_decode=args.compile_decode,
+    )
+    session = engine.create_session(system_text=args.system or None)
+    print(f'PHOTON Multi-Turn Session ready (quant={engine.quant_backend}, pyramid={engine.pyramid}, offload={engine.offload_dtype}). Type /reset or /quit.')
+    while True:
+        try:
+            user_text = input('\nYou> ').strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not user_text:
+            continue
+        if user_text in ('/quit', '/exit'):
+            break
+        if user_text == '/reset':
+            session.reset()
+            print('[session reset]')
+            continue
+        reply, stats = session.chat(user_text, max_new_tokens=args.max_new, use_restore=not args.no_restore)
+        print(f'\nAssistant> {reply}')
+        print(
+            f'[turn={session.turn_count} total_tok={stats.prompt_tokens} kv_slots={stats.final_kv_slots} '
+            f'(-{stats.kv_reduction_pct}%) L3={stats.pyramid_l3_slots} L2={stats.pyramid_l2_slots} '
+            f'restored={stats.restored_blocks} ttft={stats.ttft_s:.2f}s dec={stats.decode_tok_s:.1f} tok/s]'
+        )
+
+
 def main():
     ap = argparse.ArgumentParser(prog='photon-plugin', description='PHOTON-Plug CLI for frozen-weight KV compression')
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -291,6 +345,8 @@ def main():
     pc.add_argument('--no-4bit', action='store_true')
     pc.add_argument('--chunk-sizes', default='4,4', help='Comma-separated hierarchy e.g. 4,4 (16x) or 4,4,4 (64x)')
     pc.add_argument('--r-expand', type=int, default=1)
+    pc.add_argument('--rank', type=int, default=32, help='Low-rank bottleneck dim (0 = full-rank legacy; 32/64 = compact LoRA-style)')
+    pc.add_argument('--save-dtype', choices=['bf16', 'fp32'], default='bf16')
     pc.add_argument('--seq-len', type=int, default=1408)
     pc.add_argument('--prefix-len', type=int, default=1280)
     pc.add_argument('--keep-tail', type=int, default=64)
@@ -319,12 +375,17 @@ def main():
     pb.add_argument('--model', required=True, help='HF model ID or exported PHOTON directory')
     pb.add_argument('--adapter', default='')
     pb.add_argument('--no-4bit', action='store_true')
+    pb.add_argument('--quant-backend', choices=['bnb4', 'torchao-int4', 'torchao-int8', 'none'], default=None)
     pb.add_argument('--lengths', default='1024,4096,16384,32768')
     pb.add_argument('--max-new', type=int, default=64)
     pb.add_argument('--chunk-size', type=int, default=None)
     pb.add_argument('--restore-blocks', type=int, default=None)
     pb.add_argument('--query-tail', type=int, default=None)
     pb.add_argument('--offload-dtype', choices=['int8', 'bf16', 'recompute'], default=None)
+    pb.add_argument('--no-pyramid', action='store_true', help='Disable L2/L3 distance pyramid folding')
+    pb.add_argument('--pyramid-mid-blocks', type=int, default=256)
+    pb.add_argument('--no-static-cache', action='store_true')
+    pb.add_argument('--compile-decode', choices=['auto', 'true', 'false'], default='auto')
     pb.add_argument('--baseline-max-len', type=int, default=16384)
     pb.add_argument('--skip-needle', action='store_true')
     pb.add_argument('--out', default='benchmark_cli.json')
@@ -334,17 +395,41 @@ def main():
     pg.add_argument('--model', required=True, help='HF model ID or exported PHOTON directory')
     pg.add_argument('--adapter', default='')
     pg.add_argument('--no-4bit', action='store_true')
+    pg.add_argument('--quant-backend', choices=['bnb4', 'torchao-int4', 'torchao-int8', 'none'], default=None)
     pg.add_argument('--prompt', default='')
     pg.add_argument('--prompt-file', default='')
     pg.add_argument('--max-new', type=int, default=128)
     pg.add_argument('--chunk-size', type=int, default=None)
     pg.add_argument('--restore-blocks', type=int, default=None)
     pg.add_argument('--offload-dtype', choices=['int8', 'bf16', 'recompute'], default=None)
+    pg.add_argument('--no-pyramid', action='store_true')
+    pg.add_argument('--pyramid-mid-blocks', type=int, default=256)
+    pg.add_argument('--no-static-cache', action='store_true')
+    pg.add_argument('--compile-decode', choices=['auto', 'true', 'false'], default='auto')
     pg.add_argument('--no-restore', action='store_true')
     pg.add_argument('--baseline', action='store_true')
     pg.set_defaults(func=cmd_generate)
 
+    pch = sub.add_parser('chat', help='Interactive multi-turn PHOTON chat session')
+    pch.add_argument('--model', required=True, help='HF model ID or exported PHOTON directory')
+    pch.add_argument('--adapter', default='')
+    pch.add_argument('--no-4bit', action='store_true')
+    pch.add_argument('--quant-backend', choices=['bnb4', 'torchao-int4', 'torchao-int8', 'none'], default=None)
+    pch.add_argument('--system', default='')
+    pch.add_argument('--max-new', type=int, default=256)
+    pch.add_argument('--chunk-size', type=int, default=None)
+    pch.add_argument('--restore-blocks', type=int, default=None)
+    pch.add_argument('--offload-dtype', choices=['int8', 'bf16', 'recompute'], default=None)
+    pch.add_argument('--no-pyramid', action='store_true')
+    pch.add_argument('--pyramid-mid-blocks', type=int, default=256)
+    pch.add_argument('--no-static-cache', action='store_true')
+    pch.add_argument('--compile-decode', choices=['auto', 'true', 'false'], default='auto')
+    pch.add_argument('--no-restore', action='store_true')
+    pch.set_defaults(func=cmd_chat)
+
     args = ap.parse_args()
+    if hasattr(args, 'compile_decode') and isinstance(args.compile_decode, str):
+        args.compile_decode = True if args.compile_decode == 'true' else (False if args.compile_decode == 'false' else 'auto')
     args.func(args)
 
 

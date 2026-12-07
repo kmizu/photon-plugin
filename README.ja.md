@@ -7,15 +7,18 @@
 
 ---
 
-## 特徴（v0.3）
-- **単一 `model.safetensors` への変換（`--single-safetensors`）**：元モデルの全シャード＋`photon_plug.*` 重み＋メタデータを **1 本の `model.safetensors`** にストリーミング統合（変換時の RAM 消費は ~8 MiB）。`PhotonEngine.from_pretrained("./出力フォルダ")` 1 行でそのままロード可能。
-- **完全ロスレスの v0.3 最適化（Gemma-4-12B 256K の Peak VRAM をさらに `-624 MiB` 削減 → `8,613 MiB` / 8.4 GiB！）**：
-  - **Prefill 中の `lm_head` スキップ**（Gemma-4 で 1 チャンク約 268 MB の不要 logits 確保を撤廃）
-  - **事前確保グローバル KV バッファ**（毎チャンクの `torch.cat` 再確保スパイクを撤廃）
-  - **Zero-Copy Probe**（ルーティング時の KV 全体クローンを撤廃し in-place crop）
-  - **RecGen 準拠のアダプタ BF16 化＋Decode 時 CPU 退避**（Decode 中の GPU アダプタ常駐 0 MB）
-- **3 種類の CPU オフロード（`--offload-dtype`）**：`int8`（RAM 半減・デフォルト）/ `bf16`（ロスレス＋`k==v` 自動重複排除）/ `recompute`（**CPU RAM 0.0 MiB・量子化誤差ゼロ**、トークン ID のみ保持して選択ブロックだけオンデマンド再計算）。
-- **任意階層の圧縮（`4×4=1/16` / `4×4×4=1/64`）** ＋ **ハイブリッドモデル自動対応**（Gemma-4 等）。
+## 特徴（v0.4）
+- **距離別ピラミッド圧縮（L=2 / L=3 ハイブリッド）＋ L2 解像度ルーティング**：
+  - 直近は無圧縮 → 中間は `1/16`（L=2）→ 遠い過去は `1/64`（L=3）へ段階的に圧縮しつつ、L2 解像度のルーティング索引を保持して Needle 検索の希釈を防止。
+  - Qwen2.5-1.5B 16K の TTFT を **`11.32s → 3.98s`（2.84倍高速化）**・KV **`-96.8%`** に短縮し、Gemma-4-12B 272K では KV **`-98.3%`**（272,277 tok → 約 4,500 スロット）を達成。
+- **Decode 専用 `StaticCache` ＋ `torch.compile`（`inductor` / `cudagraphs`）＋ 高速量子化バックエンド（`--quant-backend`）**：
+  - `bnb4` / **`torchao-int4`**（Windows・Linux ともに Triton 不要の `tinygemm`）/ `torchao-int8` / `none`（BF16）を選択可能。
+  - RTX 3090（Windows・Triton なし）で `torchao-int4` ＋ `StaticCache` ＋ `cudagraphs` により Qwen2.5-1.5B の定常 Decode が **`15.77 → 57.61 tok/s`（3.65倍高速化）**。
+- **低ランクボトルネック・アダプタ（`--rank 32`）＋ BF16 ネイティブ保存**：
+  - Gemma-4-12B のアダプタ容量を **`151.3 MB`（FP32）→ `12.7 MB`（`rank=64` BF16, 11.9分の1）/ `6.45 MB`（`rank=32` BF16, 23.5分の1）** まで軽量化。
+- **Multi-turn セッション対応（`PhotonSession` / `photon-plugin chat`）**：
+  - `base_cache` を常に純粋な圧縮状態に保ち、ターンごとに前ターンの復元ブロックをパージして新しい質問に合う過去ブロックを動的再復元＋新規トークンを逐次ピラミッド圧縮。
+- **単一 `model.safetensors` 変換（`--single-safetensors`）** ＋ **v0.3 完全ロスレス最適化**（`lm_head` スキップ・事前確保 KV・Zero-Copy Probe・RecGen アダプタ CPU 退避・CPU RAM 0 MiB の `--offload-dtype recompute`）。
 
 ---
 
@@ -27,6 +30,7 @@
 | **1K** (`1,001`) | `0.123s` | `0.774s` | `26.8 tok/s` | `25.8 tok/s` | `1,482 MiB` | **`1,305 MiB`** | `-76.1%` | — |
 | **4K** (`4,108`) | `0.883s` | `2.736s` | `29.2 tok/s` | `26.2 tok/s` | `3,212 MiB` | **`1,313 MiB`** | `-89.2%` | **正解** (`MAPLE-SEVEN`) |
 | **16K** (`16,561`) | `251.75s` | **`11.32s` (22.2倍)** | `21.4 tok/s` | **`25.9 tok/s` (1.21倍)** | `31,515 MiB` | **`1,337 MiB`** (`-30.2 GB`) | `-92.6%` | **正解** (`COBALT-492`) |
+| **16K (v0.4 Pyramid + recompute)** (`16,561`) | `251.75s` | **`3.98s` (63.3倍)** | `21.4 tok/s` | **`24.4 tok/s`** (`torchao-int4`+CG で `57.6 tok/s`) | `31,515 MiB` | **`1,227 MiB`** (CPU `0.0 MiB`) | **`-96.8%`** | Multi-turn **正解** |
 | **32K** (`33,174`) | **OOM** | **`22.71s`** | **OOM** | **`24.9 tok/s`** | **OOM** | **`1,384 MiB`** | `-93.2%` | **正解** (`AMBER-KITE`) |
 
 ### 2. Hybrid Transformer：`unsloth/gemma-4-12b-it`（Full 8 層 + Sliding 40 層 / アダプタ 151.3 MB）
@@ -40,6 +44,7 @@
 | **100K+** (`106,254`) | *(24GB超でスキップ)* | **`83.01s`** | — | **`11.3 tok/s`** | *(>30 GB)* | **`8,792 MiB`** (`1K比 +319 MB`!) | **`-93.6%`** | **正解** (`COBALT-492`, `restore_blocks=8`) |
 | **256K (上限, v0.2 bf16)** (`257,572`) | *(24GB超でスキップ)* | **`216.89s`** | — | **`11.2 tok/s`** | *(>30 GB)* | **`9,237 MiB`** (`1K比 +764 MB`) | **`-93.7%`** | **正解** (`MAPLE-SEVEN`, `restore_blocks=8`) |
 | **256K (上限, v0.3 recompute)** (`257,572`) | *(24GB超でスキップ)* | **`202.27s`** | — | **`11.0 tok/s`** | *(>30 GB)* | **`8,613 MiB`** (`v0.2比 -624 MB`, CPU `0.0 MiB`!) | **`-93.7%`** | 16K **正解** (256K sink 付き再計算へ改良) |
+| **272K (v0.4 Pyramid L2/L3 + recompute)** (`272,277`) | *(24GB超でスキップ)* | **`204.63s`** (`1,331 tok/s`) | — | **`7.3 tok/s`** | *(>30 GB)* | **`8,705 MiB`** (CPU `0.0 MiB`!) | **`-98.3%`** | 16K **正解** (`-96.0%` KV) |
 
 ### 使う前に知っておくポイント
 - **効果が出る長さ**：1K〜4K の短文ではチャンク分割＋ルーティング分のオーバーヘッド（約 0.6〜1.0 秒）が出るため、通常版より TTFT がわずかに遅くなります。本領を発揮するのは **8K〜32K 以上の長文** です（24 GB GPU で通常版が共有メモリ落ち／OOM する領域を、ほぼ一定の VRAM でそのまま回せます）。
@@ -56,7 +61,7 @@ git clone https://github.com/kmizu/photon-plugin.git
 cd photon-plugin
 
 # 依存パッケージをまとめて導入（Windows/Linux では PyTorch cu128 も自動解決）
-uv sync --extra quant
+uv sync --extra quant --extra fast-quant
 ```
 
 GitHub から直接 `uv tool` として入れることもできます：
@@ -89,6 +94,12 @@ uv run photon-plugin export \
 uv run photon-plugin generate \
   --model ./gemma4-12b-photon-single \
   --prompt "PHOTONの仕組みを3行で教えて。"
+
+# 対話型の Multi-turn チャットセッション（動的パージ＆再ルーティング対応）
+uv run photon-plugin chat \
+  --model ./gemma4-12b-photon-single \
+  --quant-backend torchao-int4 \
+  --offload-dtype recompute
 
 # 1K〜256K の速度・VRAM・合言葉ベンチマーク
 uv run photon-plugin benchmark \
